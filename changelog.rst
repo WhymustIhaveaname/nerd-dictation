@@ -3,6 +3,19 @@
 Changelog
 #########
 
+- 2026/12/25: Add ``--engine=openai``: Silero VAD splits speech at pauses, each segment is transcribed by the
+  OpenAI API (``--openai-model``, default ``gpt-transcribe``) and pasted in order.
+  New options ``--openai-prompt``, ``--vad-pause``, ``--vad-model``, ``--ascii-punctuation``.
+- 2026/12/25: ``voice-typing.sh`` defaults to the OpenAI engine (fresh process per dictation, pidfile, log file);
+  ``voice-typing-kill.sh`` cancels and force-kills unresponsive processes.
+- 2026/12/25: Manage dependencies with uv (``pyproject.toml``); sherpa-onnx and sounddevice moved to the ``local`` extra.
+- 2026/12/25: OpenAI engine records through ``pw-record`` instead of PortAudio, whose ALSA probing woke the
+  suspended discrete GPU and delayed recording by ~2 s; recording now starts ~0.15 s after the hotkey.
+- 2026/12/25: Adaptive input gain in front of the VAD (no fixed level threshold), segments uploaded as FLAC
+  and peak-normalized.
+- 2026/12/25: Add ``--no-trailing-period`` (a segment's final period is typed only when more text follows) and
+  ``--terminal-context`` (text on the focused terminal's screen, read via AT-SPI, is sent as context).
+- 2026/12/25: ``--debug-audio-dir`` also writes a JSON per session (screen context, prompts, per-segment results).
 - 2026/02/28: Add ``--engine=sherpa`` for sherpa-onnx streaming speech recognition with CUDA GPU acceleration.
 - 2026/02/28: Add ``--simulate-input-tool=YDOTOOL_CLIPBOARD`` for Wayland clipboard injection via ``wl-copy``.
 - 2026/02/28: Timeout auto-suspend in ``--continuous`` mode (``SIGUSR1`` instead of exit).

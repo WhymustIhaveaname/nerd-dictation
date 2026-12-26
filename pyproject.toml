@@ -1,3 +1,26 @@
+[project]
+name = "nerd-dictation"
+version = "0.0.0"
+description = "Fork of nerd-dictation with cloud ASR and sherpa-onnx engines"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "httpx",
+    "onnxruntime",
+    "soundfile",
+    "jeepney",
+]
+
+[project.optional-dependencies]
+# Local offline engine (--engine=sherpa); not installed by default.
+local = ["sherpa-onnx", "sounddevice"]
+
+[dependency-groups]
+bench = ["jiwer", "cn2an", "scipy", "websockets"]
+
+[tool.uv]
+package = false
+
 [tool.black]
 line-length = 119
 target-version = ['py310']

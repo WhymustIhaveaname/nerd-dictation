@@ -21,6 +21,7 @@ import time
 
 # Types.
 from typing import (
+    Any,
     Dict,
     IO,
     List,
@@ -923,17 +924,19 @@ def debug_save_audio_session(
     debug_audio_buf: List[bytes],
     sample_rate: int,
     sample_width: int,
-) -> None:
+) -> str:
+    """Write the buffered audio to ``<dir>/MMDD-HHMMSS.wav`` and return its path ("" if nothing written)."""
     if not debug_audio_dir or not debug_audio_buf:
-        return
+        return ""
     import wave as _wave
-    wav_name = time.strftime("%m%d-%H%M%S") + ".wav"
-    with _wave.open(os.path.join(debug_audio_dir, wav_name), "wb") as wf:
+    wav_path = os.path.join(debug_audio_dir, time.strftime("%m%d-%H%M%S") + ".wav")
+    with _wave.open(wav_path, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(sample_width)
         wf.setframerate(sample_rate)
         wf.writeframes(b"".join(debug_audio_buf))
     debug_audio_buf.clear()
+    return wav_path
 
 
 def denoise_audio(data: bytes, sample_rate: int, level: int, dtype: str = "int16") -> bytes:
@@ -1670,6 +1673,655 @@ def text_from_sherpa_pipe(
     return handled_any
 
 
+# -----------------------------------------------------------------------------
+# Engine: OpenAI (cloud transcription, one request per pause-delimited segment)
+#
+# Audio is captured locally, Silero VAD cuts it at pauses, and each segment is sent to the
+# OpenAI transcription endpoint as soon as the pause is detected. Results are pasted in order.
+# Unlike the local engines there is no resident model, so each dictation is a fresh process.
+
+OPENAI_DEFAULT_MODEL = "gpt-transcribe"
+OPENAI_DEFAULT_PROMPT = "以下是普通话夹杂英文技术术语的口述，使用简体中文，英文单词保持英文拼写。"
+VAD_DEFAULT_MODEL = os.path.join(os.path.dirname(os.path.realpath(__file__)), "models", "silero_vad.onnx")
+
+_FULLWIDTH_PUNCT = (
+    ("……", "..."),
+    ("——", " - "),
+    ("，", ", "),
+    ("。", ". "),
+    ("？", "? "),
+    ("！", "! "),
+    ("：", ": "),
+    ("；", "; "),
+    ("、", ", "),
+    ("（", " ("),
+    ("）", ") "),
+    ("“", '"'),
+    ("”", '"'),
+    ("‘", "'"),
+    ("’", "'"),
+    ("《", '"'),
+    ("》", '"'),
+    ("【", "["),
+    ("】", "]"),
+    ("～", "~"),
+    ("％", "%"),
+)
+_CJK_CHARS = "㐀-䶿一-鿿豈-﫿"
+
+
+def format_text_ascii_punctuation(text: str) -> str:
+    """
+    Convert full-width punctuation to ASCII followed by a space, and put spaces between
+    CJK characters and Latin letters or digits, e.g. "训练了50个epoch，准确率95%。"
+    becomes "训练了 50 个 epoch, 准确率 95%."
+    """
+    import re
+
+    for src, dst in _FULLWIDTH_PUNCT:
+        text = text.replace(src, dst)
+    # ASCII punctuation directly followed by CJK (some models emit "东西,你"): add the space.
+    text = re.sub(r"([,.?!;:])(?=[%s])" % _CJK_CHARS, r"\1 ", text)
+    text = re.sub(r"([%s])([A-Za-z0-9])" % _CJK_CHARS, r"\1 \2", text)
+    text = re.sub(r"([A-Za-z0-9%%])([%s])" % _CJK_CHARS, r"\1 \2", text)
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r" +([,.?!;:)\]])", r"\1", text)
+    text = re.sub(r"([(\[]) +", r"\1", text)
+    return text.strip()
+
+
+def _split_final_period(text: str) -> Tuple[str, str]:
+    """Split off a final period ("." or "。", not an ellipsis): ``(text_without_it, period)``."""
+    stripped = text.rstrip()
+    for period in (".", "。"):
+        if stripped.endswith(period) and not stripped.endswith("..."):
+            return stripped[: -len(period)], period
+    return text, ""
+
+
+def _segment_separator(prev: str, text: str) -> str:
+    """Space between consecutive pasted segments, matching ASCII punctuation style."""
+    if not prev or not text or prev[-1].isspace() or text[0].isspace():
+        return ""
+    if prev[-1] in ",.?!;:)\"'" or (prev[-1].isascii() and prev[-1].isalnum()):
+        return " "
+    if text[0].isascii() and text[0].isalnum():
+        return " "
+    return ""
+
+
+def _notify(message: str, urgency: str = "low", ms: int = 1500) -> None:
+    # try-catch approved: notifications are best-effort, a missing notify-send must not stop dictation
+    try:
+        subprocess.Popen(
+            ["notify-send", "-t", str(ms), "-u", urgency, "Voice Typing", message],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+def _log(message: str) -> None:
+    sys.stderr.write("[{:s}] {:s}\n".format(time.strftime("%Y-%m-%d %H:%M:%S"), message))
+    sys.stderr.flush()
+
+
+_ATSPI_ACCESSIBLE = "org.a11y.atspi.Accessible"
+_ATSPI_TEXT = "org.a11y.atspi.Text"
+_ATSPI_STATE_ACTIVE = 1
+_ATSPI_STATE_FOCUSED = 12
+
+
+def focused_terminal_text(timeout: float = 0.3, max_visits: int = 400) -> Tuple[str, str]:
+    """
+    Text currently shown in the focused terminal, read through the AT-SPI accessibility bus.
+
+    Returns ``(app_name, text)``, or ``("", "")`` when the active window is not a terminal or the
+    toolkit does not expose one (GTK/VTE terminals such as Ptyxis do; Electron apps such as VS Code
+    don't unless accessibility is forced). Typically ~20 ms. Only the visible screen is exposed.
+    """
+    from jeepney import DBusAddress, new_method_call
+    from jeepney.io.blocking import open_dbus_connection
+
+    with open_dbus_connection(bus="SESSION") as session:
+        reply = session.send_and_get_reply(
+            new_method_call(DBusAddress("/org/a11y/bus", "org.a11y.Bus", "org.a11y.Bus"), "GetAddress"),
+            timeout=timeout,
+        )
+        address = reply.body[0]
+
+    with open_dbus_connection(bus=address) as bus:
+
+        def call(
+            name: str, path: str, iface: str, method: str, sig: Optional[str] = None, body: Tuple[Any, ...] = ()
+        ) -> Any:
+            msg = new_method_call(DBusAddress(path, name, iface), method, sig, body)
+            return bus.send_and_get_reply(msg, timeout=timeout).body
+
+        def has_state(name: str, path: str, bit: int) -> bool:
+            lo, hi = call(name, path, _ATSPI_ACCESSIBLE, "GetState")[0]
+            return bool((lo | (hi << 32)) >> bit & 1)
+
+        root = "/org/a11y/atspi/accessible/root"
+        for app_bus, app_path in call("org.a11y.atspi.Registry", root, _ATSPI_ACCESSIBLE, "GetChildren")[0]:
+            # try-catch approved: unrelated apps may hang up or misbehave on the a11y bus; skip them
+            try:
+                app_name = call(
+                    app_bus, app_path, "org.freedesktop.DBus.Properties", "Get", "ss", (_ATSPI_ACCESSIBLE, "Name")
+                )[0][1]
+                if app_name == "gnome-shell":
+                    continue
+                windows = call(app_bus, app_path, _ATSPI_ACCESSIBLE, "GetChildren")[0]
+                active = [w for w in windows if has_state(w[0], w[1], _ATSPI_STATE_ACTIVE)]
+            except Exception:
+                continue
+            for win in active:
+                stack, visits = [win], 0
+                while stack and visits < max_visits:
+                    name, path = stack.pop()
+                    visits += 1
+                    role = call(name, path, _ATSPI_ACCESSIBLE, "GetRoleName")[0]
+                    if role == "terminal" and has_state(name, path, _ATSPI_STATE_FOCUSED):
+                        props = (_ATSPI_TEXT, "CharacterCount")
+                        count = call(name, path, "org.freedesktop.DBus.Properties", "Get", "ss", props)[0][1]
+                        return app_name, str(call(name, path, _ATSPI_TEXT, "GetText", "ii", (0, count))[0])
+                    stack.extend(reversed(call(name, path, _ATSPI_ACCESSIBLE, "GetChildren")[0]))
+            if active:
+                return "", ""  # the active window belongs to this app and has no focused terminal
+    return "", ""
+
+
+_SECRET_PATTERNS = (
+    r"sk-[A-Za-z0-9_\-]{16,}",  # OpenAI / Anthropic style API keys
+    r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
+    r"xox[abprs]-[A-Za-z0-9\-]{10,}",  # Slack
+    r"AKIA[0-9A-Z]{16}",  # AWS access key id
+    r"AIza[0-9A-Za-z_\-]{30,}",  # Google API key
+    r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",  # JWT
+    r"\b[A-Fa-f0-9]{32,}\b",  # long hex: hashes, keys
+    r"[A-Za-z0-9+/_\-]{40,}={0,2}",  # long base64-like blobs, PEM bodies
+)
+
+
+def clean_terminal_context(text: str, max_chars: int) -> str:
+    """
+    Make terminal screen text usable as transcription context: drop box drawing, spinners and
+    separator lines, redact anything that looks like a secret, keep the last ``max_chars``.
+    """
+    import re
+
+    text = text.replace("\xa0", " ")
+    text = re.sub(r"(?i)\b(password|passwd|secret|token|api[_-]?key)(\s*[:=]\s*)\S+", r"\1\2<redacted>", text)
+    for pattern in _SECRET_PATTERNS:
+        text = re.sub(pattern, "<redacted>", text)
+    lines = []
+    for line in text.splitlines():
+        line = re.sub(r"[─-▟■-◿⠀-⣿⎿⏵❯•·]+", " ", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        if re.search(r"[A-Za-z%s]{2,}" % _CJK_CHARS, line):
+            lines.append(line)
+    return "\n".join(lines)[-max_chars:]
+
+
+class _PipeWireCapture:
+    """
+    Microphone capture from the default PipeWire source via ``pw-record --raw`` (float32 mono).
+
+    Not PortAudio/sounddevice: PortAudio probes every ALSA card when it initializes, which wakes the
+    runtime-suspended discrete GPU and its HDMI audio function, delaying the start of recording by ~2 s
+    (and costing power). ``pw-record`` only talks to PipeWire and delivers audio within ~0.1 s.
+    """
+
+    def __init__(self, sample_rate: int, callback: Callable[[Any], None]) -> None:
+        self._cmd = [
+            "pw-record",
+            "--raw",
+            "--rate={:d}".format(sample_rate),
+            "--channels=1",
+            "--format=f32",
+            "--latency=32ms",
+            "-",
+        ]
+        self._callback = callback
+        self._proc: "Optional[subprocess.Popen[bytes]]" = None
+
+    def start(self) -> None:
+        import threading
+
+        self._proc = subprocess.Popen(self._cmd, stdout=subprocess.PIPE, bufsize=0)
+        threading.Thread(target=self._read, args=(self._proc,), name="pw-record", daemon=True).start()
+
+    def _read(self, proc: "subprocess.Popen[bytes]") -> None:
+        import numpy as np
+
+        assert proc.stdout is not None
+        rest = b""
+        while True:
+            data = proc.stdout.read(4096)
+            if not data:
+                return  # pw-record exited; the engine's stall watchdog reports it if unexpected
+            data = rest + data
+            n = len(data) // 4 * 4
+            rest = data[n:]
+            if n:
+                self._callback(np.frombuffer(data[:n], dtype=np.float32).copy())
+
+    def stop(self) -> None:
+        if self._proc is None:
+            return
+        self._proc.terminate()
+        # try-catch approved: pw-record normally exits on SIGTERM at once; never hang the session on it
+        try:
+            self._proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+        self._proc = None
+
+
+class _SileroVAD:
+    """Silero VAD v5 ONNX model: feed 512-sample float32 frames at 16 kHz, get speech probability."""
+
+    FRAME = 512
+    CONTEXT = 64
+
+    def __init__(self, model_path: str) -> None:
+        import numpy as np
+        import onnxruntime as ort
+
+        self._np = np
+        opts = ort.SessionOptions()
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = 1
+        self._session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+        self._sr = np.array(16000, dtype=np.int64)
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros((1, self.CONTEXT), dtype=np.float32)
+
+    def __call__(self, frame: Any) -> float:
+        x = self._np.concatenate([self._context, frame[None, :]], axis=1)
+        prob, self._state = self._session.run(None, {"input": x, "state": self._state, "sr": self._sr})
+        self._context = x[:, -self.CONTEXT :]
+        return float(prob[0, 0])
+
+
+class _AdaptiveGain:
+    """
+    Level normalization in front of the VAD, so speech detection does not depend on the microphone gain.
+
+    Silero's speech probability drops sharply for quiet input (20 dB quieter: most speech frames are
+    missed), so instead of any fixed level threshold the gain follows the input: the noise floor and
+    speech level are estimated from a low and a high percentile of the frame energies of the last few
+    seconds, and the gain brings the speech level to ``TARGET_DB``. Noise is amplified by the same
+    gain, so the SNR the VAD sees is unchanged. Before speech has been heard the gain is derived from
+    the noise floor, and the gain is never negative, so a loud microphone is passed through unchanged.
+    """
+
+    TARGET_DB = -28.0
+    MAX_GAIN_DB = 40.0
+    HISTORY_S = 8.0
+    SPEECH_SPREAD_DB = 10.0  # high and low percentile this far apart: speech is present in the history
+    ASSUMED_SNR_DB = 25.0  # before any speech, assume speech will be this far above the noise floor
+    SMOOTHING = 0.1  # per 32 ms frame, ~0.3 s time constant
+
+    def __init__(self, frame_s: float) -> None:
+        import numpy as np
+        from collections import deque
+
+        self._np = np
+        self._levels: "deque[float]" = deque(maxlen=max(1, int(self.HISTORY_S / frame_s)))
+        self.gain_db = 0.0
+
+    def __call__(self, frame: Any) -> Any:
+        np = self._np
+        self._levels.append(10.0 * float(np.log10(np.mean(frame * frame) + 1e-12)))
+        levels = np.fromiter(self._levels, dtype=np.float64)
+        noise, speech = np.percentile(levels, 10), np.percentile(levels, 95)
+        if speech - noise >= self.SPEECH_SPREAD_DB:
+            want = self.TARGET_DB - speech
+        else:
+            want = self.TARGET_DB - (noise + self.ASSUMED_SNR_DB)
+        want = min(max(want, 0.0), self.MAX_GAIN_DB)
+        self.gain_db += self.SMOOTHING * (want - self.gain_db)
+        # float32 is required by the VAD model; clip the rare overshoot while the gain adapts.
+        return np.clip(frame * np.float32(10.0 ** (self.gain_db / 20.0)), -1.0, 1.0).astype(np.float32)
+
+
+class _OpenAITranscriber:
+    def __init__(self, model: str, prompt: str) -> None:
+        import httpx
+
+        key = os.environ.get("OPENAI_API_KEY", "")
+        if not key:
+            raise RuntimeError("OPENAI_API_KEY is not set")
+        self._httpx = httpx
+        self._base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+        self._model = model
+        self._prompt = prompt
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(20.0, connect=5.0),
+            headers={"Authorization": "Bearer " + key},
+        )
+
+    def warm_up(self) -> None:
+        """Open the TLS connection while the user is still speaking (free metadata request)."""
+        # try-catch approved: warm-up is an optimization, a failure here is reported by the real request
+        try:
+            self._client.get(self._base + "/models/" + self._model)
+        except self._httpx.HTTPError:
+            pass
+
+    def transcribe(self, audio: bytes, context: str, screen: str = "") -> str:
+        data = {"model": self._model, "response_format": "json"}
+        prompt = self._prompt
+        if screen:
+            # Tested: the model does not copy this into the transcript (silence -> "", short clips intact).
+            prompt += " 当前终端屏幕上的内容（仅用于识别专有名词和拼写，不是口述内容）:\n" + screen + "\n"
+        if context:
+            prompt += " 本次口述的前文: " + context
+        prompt = prompt.strip()
+        if prompt:
+            data["prompt"] = prompt
+        for attempt in range(2):
+            # try-catch approved: one retry on network errors and 429/5xx, then the caller reports the failure
+            try:
+                r = self._client.post(
+                    self._base + "/audio/transcriptions",
+                    files={"file": ("speech.flac", audio, "audio/flac")},
+                    data=data,
+                )
+                if r.status_code == 429 or r.status_code >= 500:
+                    raise self._httpx.HTTPStatusError("HTTP %d" % r.status_code, request=r.request, response=r)
+                r.raise_for_status()
+                return str(r.json().get("text", ""))
+            except (self._httpx.TransportError, self._httpx.HTTPStatusError) as ex:
+                retryable = (
+                    isinstance(ex, self._httpx.TransportError)
+                    or ex.response.status_code == 429
+                    or ex.response.status_code >= 500
+                )
+                if attempt == 1 or not retryable:
+                    if isinstance(ex, self._httpx.HTTPStatusError):
+                        raise RuntimeError("HTTP {:d}: {:s}".format(ex.response.status_code, ex.response.text[:200]))
+                    raise
+                time.sleep(0.5)
+        return ""
+
+
+def text_from_openai_pipe(
+    *,
+    exit_fn: Callable[..., int],
+    process_fn: Callable[[str], str],
+    handle_fn: Callable[[int, str], None],
+    timeout: float,
+    model: str,
+    prompt: str,
+    vad_model: str,
+    vad_pause: float,
+    ascii_punctuation: bool,
+    no_trailing_period: bool = False,
+    terminal_context: bool = False,
+    terminal_context_chars: int = 10000,
+    verbose: int = 0,
+    debug_audio_dir: str = "",
+) -> bool:
+    # Install stop handlers first: the toggle script may send SIGUSR1 at any moment.
+    stop_reason = ""
+
+    def handle_sig_stop(signum: int, _frame: Any) -> None:
+        nonlocal stop_reason
+        stop_reason = stop_reason or signal.Signals(signum).name
+
+    for sig in (signal.SIGUSR1, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, handle_sig_stop)
+
+    import threading
+    from collections import deque
+    from io import BytesIO
+
+    import numpy as np
+    import soundfile
+
+    sample_rate = 16000
+    frame_len = _SileroVAD.FRAME
+    frame_s = frame_len / sample_rate
+    speech_on, speech_off = 0.5, 0.35
+    pre_roll_frames = int(0.3 / frame_s)
+    post_roll_frames = int(0.25 / frame_s)
+    pause_frames = max(1, int(vad_pause / frame_s))
+    soft_max_s, hard_max_s = 30.0, 45.0
+    min_speech_s = 0.25
+    start_grace = max(timeout, 8.0)
+    stall_s = 2.0
+
+    # -- Start capturing before anything slow, so no speech is lost.
+    audio_queue: "queue.Queue[Any]" = queue.Queue()
+    last_callback = [time.monotonic()]
+
+    def audio_callback(samples: Any) -> None:
+        last_callback[0] = time.monotonic()
+        audio_queue.put(samples)
+
+    capture = _PipeWireCapture(sample_rate, audio_callback)
+    capture.start()
+    _notify("Recording")
+    _log("Recording started (model={:s}).".format(model))
+
+    vad = _SileroVAD(vad_model)
+    agc = _AdaptiveGain(frame_s)
+    transcriber = _OpenAITranscriber(model, prompt)
+
+    def to_pcm16(samples: Any) -> Any:
+        return (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16)
+
+    def normalize(samples: Any) -> Any:
+        # Per-segment level normalization for the API (quiet input raises CER): robust peak to 0.7,
+        # never attenuating, at most +40 dB.
+        peak = float(np.percentile(np.abs(samples), 99.9))
+        if peak <= 0.0:
+            return samples
+        return samples * min(max(0.7 / peak, 1.0), 100.0)
+
+    def to_flac(samples: Any) -> bytes:
+        # Lossless and about half the size of WAV: ~0.2 s less upload per segment, identical accuracy.
+        # (Opus is smaller still but measurably hurts accuracy on fast mixed zh-en speech.)
+        buf = BytesIO()
+        soundfile.write(buf, to_pcm16(normalize(samples)), sample_rate, format="FLAC", subtype="PCM_16")
+        return buf.getvalue()
+
+    # -- Transcription worker: keeps segment order, pastes each result as soon as it arrives.
+    segment_queue: "queue.Queue[Optional[Any]]" = queue.Queue()
+    session_text: List[str] = []
+    pending_period = ""
+    screen = [""]  # terminal context, filled by the worker thread
+    # Everything needed to reproduce the session offline; written next to the debug audio as JSON.
+    session_record: Dict[str, Any] = {
+        "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "model": model,
+        "prompt": prompt,
+        "vad_pause": vad_pause,
+        "terminal_context_enabled": terminal_context,
+        "terminal_app": "",
+        "terminal_raw": "",
+        "terminal_context": "",
+        "segments": [],
+    }
+    handled_any = False
+    cancelled = False
+    audio_seconds_sent = [0.0]
+
+    def worker() -> None:
+        nonlocal handled_any, pending_period
+        if terminal_context:
+            # Snapshot of the screen when dictation starts (later the pasted text would echo into it).
+            # try-catch approved: context is optional, any a11y/D-Bus failure just means no context
+            try:
+                app, raw = focused_terminal_text()
+                screen[0] = clean_terminal_context(raw, terminal_context_chars) if raw else ""
+                session_record.update(terminal_app=app, terminal_raw=raw, terminal_context=screen[0])
+                _log("Terminal context: {:d} chars from {:s}.".format(len(screen[0]), app or "no focused terminal"))
+            except Exception as ex:
+                _log("Terminal context unavailable: {!r}".format(ex))
+        transcriber.warm_up()
+        while True:
+            item = segment_queue.get()
+            if item is None:
+                return
+            samples, offset_s = item
+            seconds = len(samples) / sample_rate
+            record: Dict[str, Any] = {"offset_s": round(offset_s, 2), "audio_s": round(seconds, 2)}
+            session_record["segments"].append(record)
+            if cancelled:
+                record["cancelled"] = True
+                continue
+            record["previous"] = "".join(session_text)[-200:]
+            t0 = time.monotonic()
+            # try-catch approved: a failed request must not kill the session; report it and keep the audio
+            try:
+                text = transcriber.transcribe(to_flac(samples), record["previous"], screen[0]).strip()
+            except Exception as ex:
+                record["error"] = repr(ex)
+                _log("Transcription failed ({:.1f}s audio): {!r}".format(seconds, ex))
+                _notify("Transcription failed: {:s}".format(str(ex)[:120]), urgency="critical", ms=5000)
+                if debug_audio_dir:
+                    debug_save_audio_session(debug_audio_dir, [to_pcm16(samples).tobytes()], sample_rate, 2)
+                continue
+            audio_seconds_sent[0] += seconds
+            record.update(latency_s=round(time.monotonic() - t0, 3), text_raw=text)
+            _log("Segment {:.1f}s -> {:.2f}s: {:s}".format(seconds, time.monotonic() - t0, text))
+            if ascii_punctuation:
+                text = format_text_ascii_punctuation(text)
+            text = process_fn(text)
+            if not text or cancelled:
+                continue
+            # The previous segment's period was held back; type it only now that more text follows.
+            prefix = pending_period if session_text else ""
+            text = prefix + _segment_separator("".join(session_text) + prefix, text) + text
+            pending_period = ""
+            if no_trailing_period:
+                text, pending_period = _split_final_period(text)
+            # try-catch approved: ydotool/wl-copy failures exit via sys.exit; keep the worker alive instead
+            try:
+                handle_fn(0, text)
+            except BaseException as ex:
+                _log("Paste failed: {!r}".format(ex))
+                _notify("Paste failed, text is in the clipboard", urgency="critical", ms=5000)
+            record["text_pasted"] = text
+            session_text.append(text)
+            handled_any = True
+
+    worker_thread = threading.Thread(target=worker, name="transcribe", daemon=True)
+    worker_thread.start()
+
+    handle_fn(SIMULATE_INPUT_CODE_COMMAND, "SETUP")
+
+    # -- Main loop: VAD segmentation and session end detection.
+    ring: "deque[Any]" = deque(maxlen=pre_roll_frames)
+    segment: List[Any] = []
+    in_speech = False
+    speech_frames = 0
+    silence_run = 0
+    any_speech = False
+    t_last_speech = time.monotonic()
+    pending = np.zeros(0, dtype=np.float32)
+    frames_done = 0
+    segment_start_frame = 0
+    debug_audio_buf: List[Any] = []
+
+    def flush_segment() -> None:
+        nonlocal segment, in_speech, speech_frames, silence_run
+        keep = len(segment) - max(0, silence_run - post_roll_frames)
+        if speech_frames * frame_s >= min_speech_s:
+            if verbose >= 1:
+                _log("VAD segment {:.1f}s, input gain {:+.1f} dB".format(keep * frame_s, agc.gain_db))
+            segment_queue.put((np.concatenate(segment[:keep]), segment_start_frame * frame_s))
+        segment, in_speech, speech_frames, silence_run = [], False, 0, 0
+
+    code = 0
+    end_reason = ""
+    while True:
+        if stop_reason:
+            end_reason = "manual ({:s})".format(stop_reason)
+            break
+        code = exit_fn(handled_any)
+        if code != 0:
+            end_reason = "cancel" if code == -1 else "end command"
+            break
+        try:
+            block = audio_queue.get(timeout=0.1)
+        except queue.Empty:
+            if time.monotonic() - last_callback[0] > stall_s:
+                end_reason = "audio stream stalled"
+                _notify("Audio stream stalled, stopped", urgency="critical", ms=5000)
+                break
+            continue
+
+        if debug_audio_dir:
+            debug_audio_buf.append(block)
+        pending = np.concatenate([pending, block])
+        while len(pending) >= frame_len:
+            frame, pending = pending[:frame_len], pending[frame_len:]
+            frames_done += 1
+            p = vad(agc(frame))
+            # Same hysteresis as segmentation: soft word endings (speech_off <= p < speech_on) still count.
+            if p >= speech_on or (in_speech and p >= speech_off):
+                t_last_speech = time.monotonic()
+                any_speech = True
+            if not in_speech:
+                ring.append(frame)
+                if p >= speech_on:
+                    segment = list(ring)
+                    segment_start_frame = frames_done - len(segment)
+                    ring.clear()
+                    in_speech, speech_frames, silence_run = True, 1, 0
+                continue
+            segment.append(frame)
+            if p >= speech_off:
+                speech_frames += 1
+                silence_run = 0
+            else:
+                silence_run += 1
+            seg_s = len(segment) * frame_s
+            if (
+                silence_run >= pause_frames
+                or (seg_s > soft_max_s and silence_run >= int(0.2 / frame_s))
+                or seg_s > hard_max_s
+            ):
+                flush_segment()
+
+        idle = time.monotonic() - t_last_speech
+        if timeout > 0.0 and not in_speech and idle > (timeout if any_speech else start_grace):
+            end_reason = "silence timeout" if any_speech else "no speech"
+            break
+
+    capture.stop()
+
+    if code == -1:
+        cancelled = True
+    elif in_speech:
+        flush_segment()
+    segment_queue.put(None)
+    worker_thread.join(timeout=60.0)
+    handle_fn(SIMULATE_INPUT_CODE_COMMAND, "TEARDOWN")
+
+    if debug_audio_dir and debug_audio_buf:
+        os.makedirs(debug_audio_dir, exist_ok=True)
+        pcm = (np.clip(np.concatenate(debug_audio_buf), -1.0, 1.0) * 32767).astype(np.int16)
+        wav_path = debug_save_audio_session(debug_audio_dir, [pcm.tobytes()], sample_rate, 2)
+        if wav_path:
+            import json
+
+            session_record.update(audio_file=os.path.basename(wav_path), end_reason=end_reason)
+            with open(wav_path[: -len(".wav")] + ".json", "w", encoding="utf-8") as fh:
+                json.dump(session_record, fh, ensure_ascii=False, indent=1)
+
+    _log("Stopped: {:s}; {:.1f}s audio transcribed.".format(end_reason, audio_seconds_sent[0]))
+    if end_reason != "audio stream stalled":
+        _notify("Stopped" if handled_any or any_speech else "Stopped (no speech)")
+    return handled_any
+
+
 def main_begin(
     *,
     vosk_model_dir: str,
@@ -1699,6 +2351,14 @@ def main_begin(
     debug_audio_dir: str = "",
     hotwords_file: str = "",
     hotwords_score: float = 0.5,
+    openai_model: str = OPENAI_DEFAULT_MODEL,
+    openai_prompt: str = OPENAI_DEFAULT_PROMPT,
+    vad_model: str = VAD_DEFAULT_MODEL,
+    vad_pause: float = 0.7,
+    ascii_punctuation: bool = False,
+    no_trailing_period: bool = False,
+    terminal_context: bool = False,
+    terminal_context_chars: int = 10000,
 ) -> None:
     """
     Initialize audio recording, then full text to speech conversion can take place.
@@ -1853,7 +2513,24 @@ def main_begin(
         # Unreachable.
         assert False
 
-    if engine == "sherpa":
+    if engine == "openai":
+        found_any = text_from_openai_pipe(
+            exit_fn=exit_fn,
+            process_fn=process_fn,
+            handle_fn=handle_fn,
+            timeout=timeout,
+            model=openai_model,
+            prompt=openai_prompt,
+            vad_model=vad_model,
+            vad_pause=vad_pause,
+            ascii_punctuation=ascii_punctuation,
+            no_trailing_period=no_trailing_period,
+            terminal_context=terminal_context,
+            terminal_context_chars=terminal_context_chars,
+            verbose=verbose,
+            debug_audio_dir=debug_audio_dir,
+        )
+    elif engine == "sherpa":
         found_any = text_from_sherpa_pipe(
             model_dir=vosk_model_dir,
             timeout=timeout,
@@ -1997,8 +2674,104 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
         default="vosk",
         dest="engine",
         type=str,
-        choices=("vosk", "sherpa"),
-        help=("Speech recognition engine: vosk (default) or sherpa (sherpa-onnx streaming)."),
+        choices=("vosk", "sherpa", "openai"),
+        help=(
+            "Speech recognition engine.\n"
+            "- ``vosk`` local VOSK model (default).\n"
+            "- ``sherpa`` local sherpa-onnx streaming model (needs the ``local`` extra).\n"
+            "- ``openai`` OpenAI transcription API, one request per pause-delimited segment.\n"
+            "  Reads ``OPENAI_API_KEY`` and optional ``OPENAI_BASE_URL`` from the environment."
+        ),
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--openai-model",
+        dest="openai_model",
+        default=OPENAI_DEFAULT_MODEL,
+        type=str,
+        metavar="MODEL",
+        help="OpenAI transcription model for ``--engine=openai`` (default: %(default)s).",
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--openai-prompt",
+        dest="openai_prompt",
+        default=OPENAI_DEFAULT_PROMPT,
+        type=str,
+        metavar="TEXT",
+        help="Context prompt sent with each segment; the previous segments are appended automatically.",
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--vad-pause",
+        dest="vad_pause",
+        default=0.7,
+        type=float,
+        metavar="SECONDS",
+        help="Silence that ends a segment and sends it for transcription (``--engine=openai``, default: %(default)s).",
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--vad-model",
+        dest="vad_model",
+        default=VAD_DEFAULT_MODEL,
+        type=str,
+        metavar="FILE",
+        help="Silero VAD ONNX model used by ``--engine=openai``.",
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--ascii-punctuation",
+        dest="ascii_punctuation",
+        default=False,
+        action="store_true",
+        help=(
+            "Convert full-width punctuation to ASCII followed by a space, and put spaces between\n"
+            "CJK and Latin letters or digits (``--engine=openai``)."
+        ),
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--no-trailing-period",
+        dest="no_trailing_period",
+        default=False,
+        action="store_true",
+        help=(
+            "Do not end the dictation with a period: a segment's final period is held back and only typed\n"
+            "when the next segment follows (``--engine=openai``). Question and exclamation marks are kept."
+        ),
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--terminal-context",
+        dest="terminal_context",
+        default=False,
+        action="store_true",
+        help=(
+            "When the focused window is a terminal (read via AT-SPI, e.g. Ptyxis), send the text on its screen\n"
+            "as context with each segment, so names and identifiers on screen are spelled correctly.\n"
+            "Secrets (API keys, tokens, long hashes) are redacted first (``--engine=openai``)."
+        ),
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--terminal-context-chars",
+        dest="terminal_context_chars",
+        default=10000,
+        type=int,
+        metavar="N",
+        help=(
+            "Safety cap on the terminal context in characters, only against a misbehaving terminal/a11y bus;\n"
+            "a full screen is far below it, and the API accepted 12000 in tests (default: %(default)s)."
+        ),
         required=False,
     )
 
@@ -2371,6 +3144,14 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
             debug_audio_dir=args.debug_audio_dir,
             hotwords_file=args.hotwords_file,
             hotwords_score=args.hotwords_score,
+            openai_model=args.openai_model,
+            openai_prompt=args.openai_prompt,
+            vad_model=args.vad_model,
+            vad_pause=args.vad_pause,
+            ascii_punctuation=args.ascii_punctuation,
+            no_trailing_period=args.no_trailing_period,
+            terminal_context=args.terminal_context,
+            terminal_context_chars=args.terminal_context_chars,
         ),
     )
 

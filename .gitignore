@@ -1,5 +1,8 @@
 # Generic files to ignore.
 .*
+!.gitignore
+!.editorconfig
+!.python-version
 
 # Python temp paths.
 __pycache__/
@@ -16,3 +19,9 @@ tests/test_wavs/*.wav
 
 # Debug audio dumps from --debug-audio-dir.
 /debug_audio/
+
+# Silero VAD model for --engine=openai (download: see readme).
+/models/
+
+# API benchmark outputs.
+tests/bench_results/
