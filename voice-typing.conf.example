@@ -1,0 +1,44 @@
+# voice-typing configuration (shell syntax), read by voice-typing.sh.
+#
+#   mkdir -p ~/.config/voice-typing
+#   cp voice-typing.conf.example ~/.config/voice-typing/config
+#
+# Every setting is optional; the values shown are the defaults.
+
+# Engine: openai (cloud, default) or sherpa (local model, needs `uv sync --extra local`).
+#ENGINE=openai
+
+# Seconds without speech after which dictation stops by itself.
+#TIMEOUT=5
+
+# File with your API key, keep it private (chmod 600):
+#   OPENAI_API_KEY=sk-...
+#   OPENAI_BASE_URL=https://api.openai.com/v1   (optional, e.g. a data-residency endpoint)
+#ENV_FILE="$HOME/.config/voice-typing/env"
+
+# Describe yourself to the transcription model: language mix, vocabulary, habits. Default: none.
+# A short description helps a lot; for Mandarin mixed with English terms it made hard sentences
+# stable instead of varying between 7% and 28% character error rate. Examples:
+#PROMPT="Technical dictation about Python, PyTorch and Kubernetes."
+#PROMPT="以下是普通话夹杂英文技术术语的口述，使用简体中文，英文单词保持英文拼写。"
+
+# Extra options for the openai engine (see `nerd-dictation begin --help`):
+#   --ascii-punctuation   full-width punctuation to ASCII plus a space; spaces between CJK and Latin/digits
+#   --no-trailing-period  do not end the dictation with a period
+#   --terminal-context    send the text on the focused terminal's screen as context (GTK/VTE terminals
+#                         such as Ptyxis or GNOME Terminal, read via AT-SPI)
+#   --vad-pause=0.7       silence in seconds that ends a segment and sends it for transcription
+#   --openai-model=gpt-transcribe
+#OPENAI_ARGS=()
+
+# How text is typed: YDOTOOL_CLIPBOARD (Wayland, also works with input methods such as Fcitx5),
+# YDOTOOL, WTYPE, XDOTOOL, DOTOOL.
+#SIMULATE_INPUT_TOOL=YDOTOOL_CLIPBOARD
+
+# Keep every session's audio plus a JSON with the screen context, prompts and results (debugging).
+#DEBUG_AUDIO_DIR=""
+
+# Local sherpa-onnx engine (ENGINE=sherpa).
+#SHERPA_MODEL_DIR=""
+#SHERPA_ARGS=()                 # e.g. (--hotwords-file="$HOME/.config/voice-typing/hotwords.txt")
+#SHERPA_LD_LIBRARY_PATH=""      # extra library path for CUDA, if needed

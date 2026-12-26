@@ -5,7 +5,7 @@ Usage (from nerd-dictation/):
     uv run --group bench python tests/bench_api.py              # all providers
     uv run --group bench python tests/bench_api.py oai-4o oai-mini   # selected providers
 
-Keys are read from ../.env (VoiceTyping/.env). Results are written to tests/bench_results/.
+OPENAI_API_KEY comes from the environment or an env file (see ENV_FILES). Results go to tests/bench_results/.
 Latency is measured from request start to full transcript, on a warm HTTP connection
 (one unscored warm-up request per provider), i.e. what a resident daemon would see.
 """
@@ -26,18 +26,30 @@ import jiwer
 TESTS_DIR = Path(__file__).resolve().parent
 WAV_DIR = TESTS_DIR / "test_wavs"
 RESULTS_DIR = TESTS_DIR / "bench_results"
-ENV_FILE = TESTS_DIR.parent.parent / ".env"
+# Where to find OPENAI_API_KEY if it is not already in the environment (first existing file wins):
+# $VOICE_TYPING_ENV_FILE, the launcher's default ~/.config/voice-typing/env, or a .env next to the repo.
+ENV_FILES = (
+    Path(os.environ.get("VOICE_TYPING_ENV_FILE", "/nonexistent")),
+    Path.home() / ".config" / "voice-typing" / "env",
+    TESTS_DIR.parent.parent / ".env",
+)
 
 # Generic context, no test-set vocabulary (avoid leaking ground truth).
 ZH_EN_PROMPT = "以下是普通话夹杂英文技术术语的口述，使用简体中文，英文单词保持英文拼写。"
 
 
 def load_env() -> None:
-    for line in ENV_FILE.read_text().splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            os.environ.setdefault(k, v)
+    if os.environ.get("OPENAI_API_KEY"):
+        return
+    for env_file in ENV_FILES:
+        if env_file.is_file():
+            for line in env_file.read_text().splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    os.environ.setdefault(k, v.strip().strip("\"'"))
+            return
+    sys.exit("OPENAI_API_KEY not set and no env file found in: " + ", ".join(map(str, ENV_FILES)))
 
 
 def normalize(s: str) -> str:

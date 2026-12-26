@@ -1,25 +1,45 @@
 #!/bin/bash
-# Win+H: toggle voice typing.
+# Toggle voice typing; bind this script to a hotkey (e.g. Super+H), and voice-typing-kill.sh to
+# another one (cancel).
+#
+# Personal settings live in ${XDG_CONFIG_HOME:-~/.config}/voice-typing/config (shell syntax):
+# copy voice-typing.conf.example from this directory there and edit it.
 #
 # ENGINE=openai (default): cloud transcription, a fresh process per dictation.
-#   Not running -> start recording immediately; each pause-delimited segment is pasted as it is transcribed.
+#   Not running -> start recording at once; each pause-delimited segment is pasted as it is transcribed.
 #   Running     -> stop: the segment in progress is transcribed and pasted, then the process exits.
 #   It also stops by itself after TIMEOUT seconds without speech.
 # ENGINE=sherpa: local model kept resident, suspended (SIGSTOP) between uses.
-#   Needs `uv sync --extra local` in nerd-dictation/.
+#   Needs `uv sync --extra local` and SHERPA_MODEL_DIR.
 #
-# Logs: ~/.cache/voice-typing/voice-typing.log
-ENGINE="${VOICE_TYPING_ENGINE:-openai}"
-TIMEOUT=5
+# Logs: ${XDG_CACHE_HOME:-~/.cache}/voice-typing/voice-typing.log
 
-ROOT="$HOME/Codes/VoiceTyping"
-ND_DIR="$ROOT/nerd-dictation"
+ND_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/voice-typing"
+
+# -- Defaults; override them in the config file (see voice-typing.conf.example).
+ENGINE=openai
+TIMEOUT=5
+ENV_FILE="$CONFIG_DIR/env"
+PROMPT=""
+OPENAI_ARGS=()
+SIMULATE_INPUT_TOOL=YDOTOOL_CLIPBOARD
+DEBUG_AUDIO_DIR=""
+SHERPA_MODEL_DIR=""
+SHERPA_ARGS=()
+SHERPA_LD_LIBRARY_PATH=""
 PYTHON="$ND_DIR/.venv/bin/python"
+
+if [ -r "$CONFIG_DIR/config" ]; then
+    . "$CONFIG_DIR/config"
+fi
+ENGINE="${VOICE_TYPING_ENGINE:-$ENGINE}"
+
 NERD_DICTATION="$ND_DIR/nerd-dictation"
-LOG_DIR="$HOME/.cache/voice-typing"
+LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/voice-typing"
 LOG="$LOG_DIR/voice-typing.log"
 PIDFILE="${XDG_RUNTIME_DIR:-/tmp}/voice-typing.pid"
-export YDOTOOL_SOCKET="/run/user/$(id -u)/.ydotool_socket"
+export YDOTOOL_SOCKET="${YDOTOOL_SOCKET:-/run/user/$(id -u)/.ydotool_socket}"
 
 mkdir -p "$LOG_DIR"
 if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG")" -gt 1000000 ]; then
@@ -34,53 +54,67 @@ running_pid() {
 }
 
 PID=$(running_pid)
+DEBUG_ARGS=()
+if [ -n "$DEBUG_AUDIO_DIR" ]; then
+    DEBUG_ARGS=(--debug-audio-dir="$DEBUG_AUDIO_DIR")
+fi
 
 if [ "$ENGINE" = "openai" ]; then
     if [ -n "$PID" ]; then
         kill -USR1 "$PID"
         exit 0
     fi
-    if [ ! -r "$ROOT/.env" ]; then
-        notify-send -t 5000 -u critical "Voice Typing" "Missing $ROOT/.env with OPENAI_API_KEY"
+    if [ -r "$ENV_FILE" ]; then
+        set -a
+        . "$ENV_FILE"
+        set +a
+    fi
+    if [ -z "$OPENAI_API_KEY" ]; then
+        notify-send -t 8000 -u critical "Voice Typing" \
+            "No OPENAI_API_KEY: put it in $ENV_FILE (see voice-typing.conf.example in $ND_DIR)"
         exit 1
     fi
-    set -a
-    . "$ROOT/.env"
-    set +a
     "$PYTHON" "$NERD_DICTATION" begin \
         --engine=openai \
-        --simulate-input-tool=YDOTOOL_CLIPBOARD \
-        --ascii-punctuation \
-        --no-trailing-period \
-        --terminal-context \
+        --openai-prompt="$PROMPT" \
+        --simulate-input-tool="$SIMULATE_INPUT_TOOL" \
         --timeout="$TIMEOUT" \
-        --debug-audio-dir="$ND_DIR/debug_audio" \
+        "${DEBUG_ARGS[@]}" \
+        "${OPENAI_ARGS[@]}" \
         >>"$LOG" 2>&1 &
     echo $! >"$PIDFILE"
     exit 0
 fi
 
+if [ "$ENGINE" != "sherpa" ]; then
+    notify-send -t 5000 -u critical "Voice Typing" "Unknown ENGINE=$ENGINE (openai or sherpa)"
+    exit 1
+fi
+
 # -- sherpa (local) engine: resident model, suspend/resume.
-NVIDIA_LIB="$HOME/.local/lib/python3.13/site-packages/nvidia"
-export LD_LIBRARY_PATH="$NVIDIA_LIB/curand/lib:$NVIDIA_LIB/cufft/lib:$NVIDIA_LIB/nvjitlink/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-MODEL_DIR="$ROOT/vosk-models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
+if [ -n "$SHERPA_LD_LIBRARY_PATH" ]; then
+    export LD_LIBRARY_PATH="$SHERPA_LD_LIBRARY_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 
 if [ -z "$PID" ]; then
+    if [ ! -d "$SHERPA_MODEL_DIR" ]; then
+        notify-send -t 8000 -u critical "Voice Typing" "Set SHERPA_MODEL_DIR in $CONFIG_DIR/config"
+        exit 1
+    fi
     notify-send -t 3000 -u normal "Voice Typing" "Loading local model..."
     "$PYTHON" "$NERD_DICTATION" begin \
         --engine=sherpa \
-        --vosk-model-dir="$MODEL_DIR" \
-        --simulate-input-tool=YDOTOOL_CLIPBOARD \
+        --vosk-model-dir="$SHERPA_MODEL_DIR" \
+        --simulate-input-tool="$SIMULATE_INPUT_TOOL" \
         --continuous \
-        --noise-reduction=0 \
-        --timeout=3 \
-        --debug-audio-dir="$ND_DIR/debug_audio" \
-        --hotwords-file="$ND_DIR/hotwords.txt" \
+        --timeout="$TIMEOUT" \
+        "${DEBUG_ARGS[@]}" \
+        "${SHERPA_ARGS[@]}" \
         >>"$LOG" 2>&1 &
     echo $! >"$PIDFILE"
 elif [ "$(awk '/^State:/{print $2}' /proc/"$PID"/status 2>/dev/null)" = "T" ]; then
     kill -CONT "$PID"
     notify-send -t 1500 -u low "Voice Typing" "Recording"
 else
-    notify-send -t 1500 -u low "Voice Typing" "Already recording (Win+G to kill)"
+    notify-send -t 1500 -u low "Voice Typing" "Already recording (use the cancel hotkey to kill)"
 fi

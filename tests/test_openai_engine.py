@@ -21,7 +21,7 @@ import numpy as np
 
 TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR))
-from bench_api import load_env  # noqa: E402
+from bench_api import ZH_EN_PROMPT, load_env  # noqa: E402
 
 WAVS = ["zh_en_lite_slow.wav", "en_normal.wav", "zh_en_heavy_normal.wav"]
 GAP_S = 1.5
@@ -106,7 +106,7 @@ def main(mode):
         handle_fn=handle_fn,
         timeout=4.0,
         model=nd.OPENAI_DEFAULT_MODEL,
-        prompt=nd.OPENAI_DEFAULT_PROMPT,
+        prompt=ZH_EN_PROMPT,  # the test recordings are Mandarin mixed with English terms
         vad_model=nd.VAD_DEFAULT_MODEL,
         vad_pause=0.7,
         ascii_punctuation=True,

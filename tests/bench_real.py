@@ -44,12 +44,12 @@ REF = "gpt-transcribe"
 
 SYSTEMS = {
     # name: (label, $/min, kind)
-    "local-sherpa": ("本地 sherpa（以前在用）", 0.0, "local"),
+    "local-sherpa": ("Local sherpa-onnx (previous engine)", 0.0, "local"),
     "gpt-transcribe": ("OpenAI gpt-transcribe", 0.0045, "batch"),
     "gpt-4o-transcribe": ("OpenAI gpt-4o-transcribe", 0.006, "batch"),
-    "gpt-4o-mini-zh": ("OpenAI gpt-4o-mini-transcribe（指定中文）", 0.003, "batch"),
+    "gpt-4o-mini-zh": ("OpenAI gpt-4o-mini-transcribe (language=zh)", 0.003, "batch"),
     "whisper-1": ("OpenAI whisper-1", 0.006, "batch"),
-    "gpt-live-transcribe": ("OpenAI gpt-live-transcribe（流式）", 0.017, "stream"),
+    "gpt-live-transcribe": ("OpenAI gpt-live-transcribe (streaming)", 0.017, "stream"),
 }
 
 
@@ -231,7 +231,7 @@ def render(clips, results):
                 html.escape(label),
                 "—" if name == REF else ("%.1f%%" % (100 * statistics.mean(diffs)) if diffs else "—"),
                 ("%.2f s" % statistics.median(lats)) if lats else "—",
-                ("$%.4f" % price) if price is not None else "按 token",
+                ("$%.4f" % price) if price is not None else "per token",
                 errs,
             )
         )
@@ -242,7 +242,7 @@ def render(clips, results):
         for name, (label, _, _) in SYSTEMS.items():
             v = results.get(name, {}).get(c["src"], {})
             if "error" in v:
-                body, d = '<span class="err">失败：%s</span>' % html.escape(v["error"][:160]), ""
+                body, d = '<span class="err">failed: %s</span>' % html.escape(v["error"][:160]), ""
             else:
                 t = v.get("text", "")
                 body = html.escape(t) if name == REF else diff_html(ref, t)
@@ -253,12 +253,12 @@ def render(clips, results):
                 % ("ref" if name == REF else "", html.escape(label), d, "" if lat is None else "%.2fs" % lat, body)
             )
         blocks.append(
-            '<section><h2>#%d <span class="meta">%s · %s 月 · %.1f s</span></h2>'
+            '<section><h2>#%d <span class="meta">%s · month %s · %.1f s</span></h2>'
             '<audio controls preload="none" src="clips/%s"></audio>'
-            "<table><tr><th>系统</th><th>与参照差异</th><th>延迟</th><th>转写</th></tr>%s</table></section>"
+            "<table><tr><th>System</th><th>Diff vs ref</th><th>Latency</th><th>Transcript</th></tr>%s</table></section>"
             % (i, c["src"], c["month"].lstrip("0"), c["duration"], c["src"], "".join(trs))
         )
-    page = """<!doctype html><html lang="zh"><meta charset="utf-8"><title>语音识别真实录音对比</title>
+    page = """<!doctype html><html lang="en"><meta charset="utf-8"><title>ASR comparison on real dictation recordings</title>
 <style>
 body{font:15px/1.6 system-ui,"Noto Sans CJK SC",sans-serif;max-width:1180px;margin:2em auto;padding:0 1em;color:#1d1d1f}
 h1{font-size:1.5em}h2{font-size:1.1em;margin:1.8em 0 .4em}.meta{color:#888;font-weight:normal;font-size:.85em}
@@ -267,11 +267,12 @@ th{font-weight:600;color:#555;font-size:.9em}.sys{white-space:nowrap;color:#444;
 tr.ref td{background:#f3f7ff}mark{background:#ffd9d9;border-radius:2px}del{color:#d33;text-decoration:none;font-weight:bold}
 .err{color:#b00}.note{background:#fafafa;border-left:3px solid #999;padding:.6em 1em;color:#444}audio{width:100%%;max-width:520px}
 </style>
-<h1>语音识别：%d 条真实口述录音对比</h1>
-<p class="note">录音随机抽自 2026 年 3–6 月 voice typing 的调试录音，没有人工标注。
-“与参照差异”以 <b>gpt-transcribe</b> 为参照（浅蓝行），表示和它有多不一样，<b>不等于错误率</b>，请以听为准。
-红底是和参照不同的字（鼠标悬停看参照写法），红色 ∧ 表示比参照少了字。延迟是从发出请求到拿到全文，流式是说完到最终结果；本地 sherpa 不计延迟。</p>
-<table><tr><th>系统</th><th>平均差异</th><th>延迟中位数</th><th>$/分钟</th><th>失败</th></tr>%s</table>
+<h1>ASR comparison on %d real dictation recordings</h1>
+<p class="note">Recordings are a random sample of the voice typing debug audio, without ground truth.
+"Diff vs ref" is the character difference from <b>gpt-transcribe</b> (blue row): how different, <b>not an error rate</b>; listen to judge.
+Red background marks characters that differ from the reference (hover for the reference text), a red ∧ marks missing text.
+Latency is request start to full transcript; for streaming, end of audio to final transcript; none for the local engine.</p>
+<table><tr><th>System</th><th>Mean diff</th><th>Median latency</th><th>$/min</th><th>Failures</th></tr>%s</table>
 %s</html>""" % (
         len(clips),
         "".join(rows_sum),

@@ -17,6 +17,39 @@ Zero Overhead
 Dictation is accessed manually with begin/end commands.
 
 
+Voice Typing Launcher (this fork)
+=================================
+
+This fork adds a cloud engine (``--engine=openai``) and a hotkey launcher for Wayland desktops.
+Speech is cut at pauses locally (Silero VAD), each segment is transcribed by the OpenAI API
+(``gpt-transcribe`` by default) and pasted as soon as it is ready, about a second after you stop talking.
+The local engines (``--engine=sherpa``, ``--engine=vosk``) are still available.
+
+Setup:
+
+.. code-block:: sh
+
+   # Python environment (uv), PipeWire tools, typing tools.
+   uv sync --compile-bytecode
+   sudo dnf install pipewire-utils ydotool wl-clipboard   # or your distribution's equivalents
+
+   # Voice activity detection model.
+   mkdir -p models
+   curl -L -o models/silero_vad.onnx \
+       https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx
+
+   # Personal settings and API key.
+   mkdir -p ~/.config/voice-typing
+   cp voice-typing.conf.example ~/.config/voice-typing/config   # then edit it
+   (umask 077; echo 'OPENAI_API_KEY=sk-...' > ~/.config/voice-typing/env)
+
+Then bind ``voice-typing.sh`` to a hotkey (start / stop) and ``voice-typing-kill.sh`` to another one (cancel).
+``ydotoold`` must run as a user service, see ``readme-ydotool.rst``.
+Everything personal (prompt describing your speech, punctuation style, debugging) is configured in
+``~/.config/voice-typing/config``; ``voice-typing.conf.example`` documents every option.
+Logs go to ``~/.cache/voice-typing/voice-typing.log``.
+
+
 Usage
 =====
 

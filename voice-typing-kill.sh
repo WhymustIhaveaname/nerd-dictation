@@ -1,7 +1,7 @@
 #!/bin/bash
-# Win+G: cancel voice typing. Pending speech is discarded (nothing is pasted);
+# Cancel voice typing (bind to a hotkey, e.g. Super+G). Pending speech is discarded (nothing is pasted);
 # if the process does not exit within 2 s (hung or suspended), it is killed.
-ND_DIR="$HOME/Codes/VoiceTyping/nerd-dictation"
+ND_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 PIDFILE="${XDG_RUNTIME_DIR:-/tmp}/voice-typing.pid"
 
 PID=$(cat "$PIDFILE" 2>/dev/null)

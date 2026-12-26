@@ -1681,7 +1681,10 @@ def text_from_sherpa_pipe(
 # Unlike the local engines there is no resident model, so each dictation is a fresh process.
 
 OPENAI_DEFAULT_MODEL = "gpt-transcribe"
-OPENAI_DEFAULT_PROMPT = "以下是普通话夹杂英文技术术语的口述，使用简体中文，英文单词保持英文拼写。"
+# No default prompt: describing the speaker (language mix, vocabulary, habits) belongs in the user's config.
+# A short description helps a lot, e.g. for Mandarin mixed with English terms it took a hard sentence
+# from 7-28% CER (varying run to run) to a stable 4%.
+OPENAI_DEFAULT_PROMPT = ""
 VAD_DEFAULT_MODEL = os.path.join(os.path.dirname(os.path.realpath(__file__)), "models", "silero_vad.onnx")
 
 _FULLWIDTH_PUNCT = (
@@ -2017,9 +2020,11 @@ class _OpenAITranscriber:
         prompt = self._prompt
         if screen:
             # Tested: the model does not copy this into the transcript (silence -> "", short clips intact).
-            prompt += " 当前终端屏幕上的内容（仅用于识别专有名词和拼写，不是口述内容）:\n" + screen + "\n"
+            # Labels are English so they suit any language (replayed zh sessions: no accuracy change).
+            prompt += "\nText on the user's screen (only to help with names and spelling, not part of the speech):\n"
+            prompt += screen + "\n"
         if context:
-            prompt += " 本次口述的前文: " + context
+            prompt += "\nPreceding text of this dictation: " + context
         prompt = prompt.strip()
         if prompt:
             data["prompt"] = prompt
@@ -2075,6 +2080,27 @@ def text_from_openai_pipe(
 
     for sig in (signal.SIGUSR1, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, handle_sig_stop)
+
+    # Preflight: fail at once with an actionable message (also shown as a notification).
+    import shutil
+
+    problems = []
+    if not os.path.isfile(vad_model):
+        problems.append(
+            "VAD model not found: {:s} (download it with: curl -L -o {:s} "
+            "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx)".format(
+                vad_model, vad_model
+            )
+        )
+    if shutil.which("pw-record") is None:
+        problems.append("pw-record not found (install PipeWire's command line tools, e.g. pipewire-utils)")
+    if not os.environ.get("OPENAI_API_KEY"):
+        problems.append("OPENAI_API_KEY is not set")
+    if problems:
+        for problem in problems:
+            _log("Error: " + problem)
+        _notify("; ".join(problems)[:300], urgency="critical", ms=10000)
+        sys.exit(1)
 
     import threading
     from collections import deque
@@ -2701,7 +2727,10 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
         default=OPENAI_DEFAULT_PROMPT,
         type=str,
         metavar="TEXT",
-        help="Context prompt sent with each segment; the previous segments are appended automatically.",
+        help=(
+            "Describe the speaker for ``--engine=openai``: language mix, vocabulary, habits (default: none).\n"
+            "Sent with each segment; the previous segments of the dictation are appended automatically."
+        ),
         required=False,
     )
 

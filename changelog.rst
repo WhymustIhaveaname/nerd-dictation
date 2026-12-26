@@ -3,6 +3,9 @@
 Changelog
 #########
 
+- 2026/12/25: Personal settings moved out of the code and scripts: no default prompt, English context labels,
+  ``voice-typing.sh`` reads ``~/.config/voice-typing/config`` (documented in ``voice-typing.conf.example``)
+  and locates itself; the OpenAI engine checks for the VAD model, ``pw-record`` and the API key at start.
 - 2026/12/25: Add ``--engine=openai``: Silero VAD splits speech at pauses, each segment is transcribed by the
   OpenAI API (``--openai-model``, default ``gpt-transcribe``) and pasted in order.
   New options ``--openai-prompt``, ``--vad-pause``, ``--vad-model``, ``--ascii-punctuation``.
