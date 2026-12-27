@@ -2193,12 +2193,14 @@ def text_from_openai_pipe(
         return (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16)
 
     def normalize(samples: Any) -> Any:
-        # Per-segment level normalization for the API (quiet input raises CER): robust peak to 0.7,
-        # never attenuating, at most +40 dB.
-        peak = float(np.percentile(np.abs(samples), 99.9))
-        if peak <= 0.0:
+        # Per-segment level normalization for the API (quiet input raises CER): the robust peak (99.9th
+        # percentile) goes to 0.7, but the true peak at most to 0.99 so that nothing clips; never
+        # attenuating, at most +40 dB.
+        magnitude = np.abs(samples)
+        robust, peak = float(np.percentile(magnitude, 99.9)), float(magnitude.max())
+        if robust <= 0.0:
             return samples
-        return samples * min(max(0.7 / peak, 1.0), 100.0)
+        return samples * max(1.0, min(0.7 / robust, 0.99 / peak, 100.0))
 
     def to_flac(samples: Any) -> bytes:
         # Lossless and about half the size of WAV: ~0.2 s less upload per segment, identical accuracy.
