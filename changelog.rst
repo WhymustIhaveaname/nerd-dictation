@@ -3,6 +3,7 @@
 Changelog
 #########
 
+- 2026/12/26: The per-session debug JSON also records the input source (microphone) used.
 - 2026/12/26: Add ``--clipboard=keep|restore`` for ``YDOTOOL_CLIPBOARD``: ``restore`` puts back the clipboard
   content from before the dictation (unless something else was copied meanwhile); ``keep`` is the old behavior.
 - 2026/12/25: Personal settings moved out of the code and scripts: no default prompt, English context labels,

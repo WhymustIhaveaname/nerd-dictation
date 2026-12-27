@@ -2218,6 +2218,7 @@ def text_from_openai_pipe(
         "model": model,
         "prompt": prompt,
         "vad_pause": vad_pause,
+        "input_source": "",
         "terminal_context_enabled": terminal_context,
         "terminal_app": "",
         "terminal_raw": "",
@@ -2230,6 +2231,14 @@ def text_from_openai_pipe(
 
     def worker() -> None:
         nonlocal handled_any, pending_period
+        # Which microphone this session used: the default source that pw-record records from.
+        # try-catch approved: debugging information only; pactl may be missing on PipeWire without pulse
+        try:
+            session_record["input_source"] = subprocess.run(
+                ["pactl", "get-default-source"], capture_output=True, text=True, timeout=2
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
         if terminal_context:
             # Snapshot of the screen when dictation starts (later the pasted text would echo into it).
             # try-catch approved: context is optional, any a11y/D-Bus failure just means no context
