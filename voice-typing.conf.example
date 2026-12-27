@@ -27,6 +27,8 @@
 #   --no-trailing-period  do not end the dictation with a period
 #   --terminal-context    send the text on the focused terminal's screen as context (GTK/VTE terminals
 #                         such as Ptyxis or GNOME Terminal, read via AT-SPI)
+#   --clipboard=restore   after dictating, put back what the clipboard held before (default "keep": the
+#                         whole dictated text stays in the clipboard)
 #   --vad-pause=0.7       silence in seconds that ends a segment and sends it for transcription
 #   --openai-model=gpt-transcribe
 #OPENAI_ARGS=()

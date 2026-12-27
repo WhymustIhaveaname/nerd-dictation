@@ -215,15 +215,65 @@ def simulate_typing_with_ydotool(delete_prev_chars: int, text: str) -> None:
 # Simulate Input: YDOTOOL_CLIPBOARD
 #
 _ydotool_clipboard_session_text = ""
+# What the clipboard holds after a dictation (``--clipboard``):
+# - "keep": the whole dictated text, so it can be pasted again if the input didn't land.
+# - "restore": whatever was in the clipboard before the dictation started.
+YDOTOOL_CLIPBOARD_MODE = "keep"
+_ydotool_clipboard_snapshot: Optional[Tuple[str, bytes]] = None
+_ydotool_clipboard_snapshot_ok = False
+_ydotool_clipboard_last_copied = ""
+_CLIPBOARD_TEXT_TYPES = ("text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING")
+_CLIPBOARD_META_TYPES = ("TARGETS", "TIMESTAMP", "MULTIPLE", "SAVE_TARGETS")
+
+
+def _clipboard_snapshot() -> Optional[Tuple[str, bytes]]:
+    """
+    The clipboard as ``(mime_type, data)``, or None when it is empty. Only one representation is kept:
+    plain text when offered, otherwise the first real type (e.g. an image); rich formats are not preserved.
+    """
+    listed = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=2)
+    offered = [t for t in listed.stdout.decode(errors="replace").split() if t not in _CLIPBOARD_META_TYPES]
+    if listed.returncode != 0 or not offered:
+        return None
+    mime = next((t for t in _CLIPBOARD_TEXT_TYPES if t in offered), offered[0])
+    data = subprocess.run(["wl-paste", "--no-newline", "--type", mime], capture_output=True, timeout=2).stdout
+    return mime, data
+
+
+def _clipboard_text() -> str:
+    r = subprocess.run(
+        ["wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"], capture_output=True, timeout=2
+    )
+    return r.stdout.decode(errors="replace") if r.returncode == 0 else ""
 
 
 def simulate_typing_with_ydotool_clipboard(delete_prev_chars: int, text: str) -> None:
-    global _ydotool_clipboard_session_text
+    global _ydotool_clipboard_session_text, _ydotool_clipboard_last_copied
+    global _ydotool_clipboard_snapshot, _ydotool_clipboard_snapshot_ok
     cmd = "ydotool"
 
     if delete_prev_chars == SIMULATE_INPUT_CODE_COMMAND:
         if text == "SETUP":
             _ydotool_clipboard_session_text = ""
+            _ydotool_clipboard_last_copied = ""
+            if YDOTOOL_CLIPBOARD_MODE == "restore":
+                # try-catch approved: without a snapshot the clipboard is simply left as it ends up
+                try:
+                    _ydotool_clipboard_snapshot = _clipboard_snapshot()
+                    _ydotool_clipboard_snapshot_ok = True
+                except (OSError, subprocess.SubprocessError):
+                    _ydotool_clipboard_snapshot_ok = False
+        elif text == "TEARDOWN" and YDOTOOL_CLIPBOARD_MODE == "restore":
+            if _ydotool_clipboard_snapshot_ok and _ydotool_clipboard_last_copied:
+                # Let the application read the last paste before the clipboard changes.
+                time.sleep(0.5)
+                # If the user copied something else meanwhile, leave that alone.
+                if _clipboard_text() == _ydotool_clipboard_last_copied:
+                    if _ydotool_clipboard_snapshot is None:
+                        subprocess.run(["wl-copy", "--clear"], check=False)
+                    else:
+                        mime, data = _ydotool_clipboard_snapshot
+                        subprocess.run(["wl-copy", "--type", mime], input=data, check=False)
         elif text == "TEARDOWN" and _ydotool_clipboard_session_text:
             # Leave the full session text in the clipboard so the user can
             # manually paste it if the input didn't land correctly.
@@ -257,6 +307,7 @@ def simulate_typing_with_ydotool_clipboard(delete_prev_chars: int, text: str) ->
     # Shift+Ctrl+V works in both terminals and GUI apps, whereas Ctrl+V
     # does not paste in most Linux terminals.
     subprocess.run(["wl-copy", "--", text], check=True)
+    _ydotool_clipboard_last_copied = text
     time.sleep(0.03)
     run_command_or_exit_on_failure(
         [cmd, "key", "--key-delay", "0", "42:1", "29:1", "47:1", "47:0", "29:0", "42:0"]
@@ -2385,6 +2436,7 @@ def main_begin(
     no_trailing_period: bool = False,
     terminal_context: bool = False,
     terminal_context_chars: int = 10000,
+    clipboard_mode: str = "keep",
 ) -> None:
     """
     Initialize audio recording, then full text to speech conversion can take place.
@@ -2502,6 +2554,9 @@ def main_begin(
         process_fn_is_first = False
 
         return text
+
+    global YDOTOOL_CLIPBOARD_MODE
+    YDOTOOL_CLIPBOARD_MODE = clipboard_mode
 
     #
     # Handled the resulting text
@@ -2787,6 +2842,20 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
             "When the focused window is a terminal (read via AT-SPI, e.g. Ptyxis), send the text on its screen\n"
             "as context with each segment, so names and identifiers on screen are spelled correctly.\n"
             "Secrets (API keys, tokens, long hashes) are redacted first (``--engine=openai``)."
+        ),
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--clipboard",
+        dest="clipboard_mode",
+        default="keep",
+        choices=("keep", "restore"),
+        help=(
+            "What the clipboard holds after a dictation with ``--simulate-input-tool=YDOTOOL_CLIPBOARD``:\n"
+            "- ``keep`` the whole dictated text, to paste it again if needed (default).\n"
+            "- ``restore`` whatever it held before the dictation (plain text or one format, e.g. an image);\n"
+            "  left alone if you copied something else meanwhile. Clipboard managers still see each paste."
         ),
         required=False,
     )
@@ -3181,6 +3250,7 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
             no_trailing_period=args.no_trailing_period,
             terminal_context=args.terminal_context,
             terminal_context_chars=args.terminal_context_chars,
+            clipboard_mode=args.clipboard_mode,
         ),
     )
 
