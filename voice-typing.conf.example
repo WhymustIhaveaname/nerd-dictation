@@ -8,8 +8,10 @@
 # Engine: openai (cloud, default) or sherpa (local model, needs `uv sync --extra local`).
 #ENGINE=openai
 
-# Seconds without speech after which dictation stops by itself.
-#TIMEOUT=5
+# Seconds of silence after speech after which dictation stops by itself (raise it if you pause to think).
+#TIMEOUT=3
+# Seconds to wait for the first speech after pressing the hotkey before giving up.
+#START_TIMEOUT=5
 
 # File with your API key, keep it private (chmod 600):
 #   OPENAI_API_KEY=sk-...

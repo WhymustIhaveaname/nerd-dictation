@@ -19,7 +19,8 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/voice-typing"
 
 # -- Defaults; override them in the config file (see voice-typing.conf.example).
 ENGINE=openai
-TIMEOUT=5
+TIMEOUT=3        # seconds of silence after speech that end the dictation
+START_TIMEOUT=5  # seconds to wait for the first speech
 ENV_FILE="$CONFIG_DIR/env"
 PROMPT=""
 OPENAI_ARGS=()
@@ -79,6 +80,7 @@ if [ "$ENGINE" = "openai" ]; then
         --openai-prompt="$PROMPT" \
         --simulate-input-tool="$SIMULATE_INPUT_TOOL" \
         --timeout="$TIMEOUT" \
+        --start-timeout="$START_TIMEOUT" \
         "${DEBUG_ARGS[@]}" \
         "${OPENAI_ARGS[@]}" \
         >>"$LOG" 2>&1 &
@@ -108,6 +110,7 @@ if [ -z "$PID" ]; then
         --simulate-input-tool="$SIMULATE_INPUT_TOOL" \
         --continuous \
         --timeout="$TIMEOUT" \
+        --start-timeout="$START_TIMEOUT" \
         "${DEBUG_ARGS[@]}" \
         "${SHERPA_ARGS[@]}" \
         >>"$LOG" 2>&1 &

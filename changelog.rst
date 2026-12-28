@@ -3,6 +3,8 @@
 Changelog
 #########
 
+- 2026/12/28: Add ``--start-timeout`` (wait for the first speech; was a hardcoded minimum of 8 s).
+  ``voice-typing.sh`` defaults: ``TIMEOUT=3`` (was 5) and ``START_TIMEOUT=5``.
 - 2026/12/26: The per-session debug JSON also records the input source (microphone) used.
 - 2026/12/26: Add ``--clipboard=keep|restore`` for ``YDOTOOL_CLIPBOARD``: ``restore`` puts back the clipboard
   content from before the dictation (unless something else was copied meanwhile); ``keep`` is the old behavior.

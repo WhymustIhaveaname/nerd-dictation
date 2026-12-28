@@ -2119,6 +2119,7 @@ def text_from_openai_pipe(
     no_trailing_period: bool = False,
     terminal_context: bool = False,
     terminal_context_chars: int = 10000,
+    start_timeout: float = -1.0,
     verbose: int = 0,
     debug_audio_dir: str = "",
 ) -> bool:
@@ -2169,7 +2170,8 @@ def text_from_openai_pipe(
     pause_frames = max(1, int(vad_pause / frame_s))
     soft_max_s, hard_max_s = 30.0, 45.0
     min_speech_s = 0.25
-    start_grace = max(timeout, 8.0)
+    # Silence allowed before any speech is heard; negative means the same as `timeout`.
+    start_grace = start_timeout if start_timeout >= 0.0 else timeout
     stall_s = 2.0
 
     # -- Start capturing before anything slow, so no speech is lost.
@@ -2448,6 +2450,7 @@ def main_begin(
     terminal_context: bool = False,
     terminal_context_chars: int = 10000,
     clipboard_mode: str = "keep",
+    start_timeout: float = -1.0,
 ) -> None:
     """
     Initialize audio recording, then full text to speech conversion can take place.
@@ -2619,6 +2622,7 @@ def main_begin(
             no_trailing_period=no_trailing_period,
             terminal_context=terminal_context,
             terminal_context_chars=terminal_context_chars,
+            start_timeout=start_timeout,
             verbose=verbose,
             debug_audio_dir=debug_audio_dir,
         )
@@ -2972,6 +2976,19 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
     )
 
     subparse.add_argument(
+        "--start-timeout",
+        dest="start_timeout",
+        default=-1.0,
+        type=float,
+        metavar="SECONDS",
+        help=(
+            "With ``--engine=openai``: how long to wait for the first speech before giving up\n"
+            "(default: the same as ``--timeout``)."
+        ),
+        required=False,
+    )
+
+    subparse.add_argument(
         "--idle-time",
         dest="idle_time",
         default=0.1,
@@ -3262,6 +3279,7 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
             terminal_context=args.terminal_context,
             terminal_context_chars=args.terminal_context_chars,
             clipboard_mode=args.clipboard_mode,
+            start_timeout=args.start_timeout,
         ),
     )
 
