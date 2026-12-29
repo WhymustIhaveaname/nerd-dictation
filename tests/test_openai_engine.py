@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""End-to-end check of --engine=openai with a fake microphone that plays test WAVs in real time.
+"""End-to-end check of --engine=openai (or tinyasr) with a fake microphone that plays test WAVs in real time.
 
 Usage (from nerd-dictation/, needs ../.env with OPENAI_API_KEY):
     uv run --group bench python tests/test_openai_engine.py           # silence-timeout scenario
     uv run --group bench python tests/test_openai_engine.py manual    # SIGUSR1 stop mid-speech
     ATTEN_DB=25 uv run --group bench python tests/test_openai_engine.py   # quiet microphone
+    ENGINE=tinyasr uv run --group bench --extra tinyasr python tests/test_openai_engine.py   # local TinyASR
+        (TINYASR_MODEL=path/to/pack.tzf.gz, default models/zh.tzf.gz)
 """
 
-import importlib.machinery
-import importlib.util
 import os
 import signal
 import sys
@@ -21,18 +21,10 @@ import numpy as np
 
 TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR))
-from bench_api import ZH_EN_PROMPT, load_env  # noqa: E402
+from bench_api import ZH_EN_PROMPT, load_env, load_nd  # noqa: E402
 
 WAVS = ["zh_en_lite_slow.wav", "en_normal.wav", "zh_en_heavy_normal.wav"]
 GAP_S = 1.5
-
-
-def load_nd():
-    loader = importlib.machinery.SourceFileLoader("nd", str(TESTS_DIR.parent / "nerd-dictation"))
-    spec = importlib.util.spec_from_loader("nd", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
 
 
 def read_wav(name):
@@ -71,7 +63,9 @@ class FakeCapture:
 
 
 def main(mode):
-    load_env()
+    engine = os.environ.get("ENGINE", "openai")
+    if engine == "openai":
+        load_env()
     nd = load_nd()
     parts, ends, pos = [], [], 0
     for name in WAVS:
@@ -100,7 +94,9 @@ def main(mode):
         threading.Timer(stop_at, lambda: os.kill(os.getpid(), signal.SIGUSR1)).start()
 
     t_start = time.monotonic()
-    nd.text_from_openai_pipe(
+    nd.text_from_vad_pipe(
+        engine=engine,
+        tinyasr_model=os.environ.get("TINYASR_MODEL", os.path.join(nd.MODELS_DIR, "zh.tzf.gz")),
         exit_fn=lambda handled: 0,
         process_fn=lambda s: s,
         handle_fn=handle_fn,

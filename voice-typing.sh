@@ -9,6 +9,8 @@
 #   Not running -> start recording at once; each pause-delimited segment is pasted as it is transcribed.
 #   Running     -> stop: the segment in progress is transcribed and pasted, then the process exits.
 #   It also stops by itself after TIMEOUT seconds without speech.
+# ENGINE=tinyasr: the same, but transcribed offline by TinyASR (needs `uv sync --extra tinyasr`
+#   and TINYASR_MODEL, a language pack).
 # ENGINE=sherpa: local model kept resident, suspended (SIGSTOP) between uses.
 #   Needs `uv sync --extra local` and SHERPA_MODEL_DIR.
 #
@@ -24,6 +26,9 @@ START_TIMEOUT=5  # seconds to wait for the first speech
 ENV_FILE="$CONFIG_DIR/env"
 PROMPT=""
 OPENAI_ARGS=()
+TINYASR_MODEL=""
+TINYASR_LANG=""
+TINYASR_ARGS=()
 SIMULATE_INPUT_TOOL=YDOTOOL_CLIPBOARD
 DEBUG_AUDIO_DIR=""
 SHERPA_MODEL_DIR=""
@@ -60,36 +65,49 @@ if [ -n "$DEBUG_AUDIO_DIR" ]; then
     DEBUG_ARGS=(--debug-audio-dir="$DEBUG_AUDIO_DIR")
 fi
 
-if [ "$ENGINE" = "openai" ]; then
+if [ "$ENGINE" = "openai" ] || [ "$ENGINE" = "tinyasr" ]; then
     if [ -n "$PID" ]; then
         kill -USR1 "$PID"
         exit 0
     fi
-    if [ -r "$ENV_FILE" ]; then
-        set -a
-        . "$ENV_FILE"
-        set +a
-    fi
-    if [ -z "$OPENAI_API_KEY" ]; then
-        notify-send -t 8000 -u critical "Voice Typing" \
-            "No OPENAI_API_KEY: put it in $ENV_FILE (see voice-typing.conf.example in $ND_DIR)"
-        exit 1
+    if [ "$ENGINE" = "openai" ]; then
+        if [ -r "$ENV_FILE" ]; then
+            set -a
+            . "$ENV_FILE"
+            set +a
+        fi
+        if [ -z "$OPENAI_API_KEY" ]; then
+            notify-send -t 8000 -u critical "Voice Typing" \
+                "No OPENAI_API_KEY: put it in $ENV_FILE (see voice-typing.conf.example in $ND_DIR)"
+            exit 1
+        fi
+        ENGINE_ARGS=(--openai-prompt="$PROMPT" "${OPENAI_ARGS[@]}")
+    else
+        if [ ! -r "$TINYASR_MODEL" ]; then
+            notify-send -t 8000 -u critical "Voice Typing" \
+                "Set TINYASR_MODEL in $CONFIG_DIR/config to a TinyASR language pack (see voice-typing.conf.example)"
+            exit 1
+        fi
+        ENGINE_ARGS=(--tinyasr-model="$TINYASR_MODEL")
+        if [ -n "$TINYASR_LANG" ]; then
+            ENGINE_ARGS+=(--tinyasr-lang="$TINYASR_LANG")
+        fi
+        ENGINE_ARGS+=("${TINYASR_ARGS[@]}")
     fi
     "$PYTHON" "$NERD_DICTATION" begin \
-        --engine=openai \
-        --openai-prompt="$PROMPT" \
+        --engine="$ENGINE" \
         --simulate-input-tool="$SIMULATE_INPUT_TOOL" \
         --timeout="$TIMEOUT" \
         --start-timeout="$START_TIMEOUT" \
         "${DEBUG_ARGS[@]}" \
-        "${OPENAI_ARGS[@]}" \
+        "${ENGINE_ARGS[@]}" \
         >>"$LOG" 2>&1 &
     echo $! >"$PIDFILE"
     exit 0
 fi
 
 if [ "$ENGINE" != "sherpa" ]; then
-    notify-send -t 5000 -u critical "Voice Typing" "Unknown ENGINE=$ENGINE (openai or sherpa)"
+    notify-send -t 5000 -u critical "Voice Typing" "Unknown ENGINE=$ENGINE (openai, tinyasr or sherpa)"
     exit 1
 fi
 

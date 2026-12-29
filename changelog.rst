@@ -3,6 +3,12 @@
 Changelog
 #########
 
+- 2026/12/29: Add ``--engine=tinyasr``: offline recognition with Telegram's TinyASR (its WebAssembly build run by
+  wasmtime, extra ``tinyasr``), in the same segmenting pipeline as ``openai`` (``text_from_openai_pipe`` is now
+  ``text_from_vad_pipe``). New options ``--tinyasr-model``, ``--tinyasr-lang``, ``--tinyasr-wasm``;
+  ``--terminal-context`` biases it towards the words on screen. ``voice-typing.sh``: ``ENGINE=tinyasr``,
+  ``TINYASR_MODEL``, ``TINYASR_LANG``, ``TINYASR_ARGS``. Benchmarks: ``tinyasr-zh`` in ``bench_api.py`` and
+  ``bench_real.py``.
 - 2026/12/29: Timing in the log and the debug JSON, to locate slow dictations: per segment the time it was
   queued, sent and pasted, the FLAC size, every HTTP attempt (duration, status or error, OpenAI's own processing
   time from ``openai-processing-ms``); per session the warm-up request and the time from stop to done.

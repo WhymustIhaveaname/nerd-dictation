@@ -25,6 +25,22 @@ Speech is cut at pauses locally (Silero VAD), each segment is transcribed by the
 (``gpt-transcribe`` by default) and pasted as soon as it is ready, about a second after you stop talking.
 The local engines (``--engine=sherpa``, ``--engine=vosk``) are still available.
 
+For an offline setup, ``--engine=tinyasr`` runs the same pipeline with
+`TinyASR <https://github.com/dkaraush/tinyasr>`__, Telegram's on-device recognizer (Apache-2.0):
+one ~35 MiB language pack per language, about 8x faster than real time on one laptop core, nothing sent anywhere.
+It is less accurate on technical vocabulary; measured with ``tests/bench_api.py`` on Mandarin mixed with
+English terms: 13% character error rate, against 0.8% for ``gpt-transcribe`` and 39% for the sherpa model.
+Set ``ENGINE=tinyasr`` and ``TINYASR_MODEL`` in the config, after:
+
+.. code-block:: sh
+
+   uv sync --extra tinyasr   # wasmtime, which runs TinyASR's prebuilt WebAssembly build
+   curl -L -o models/tinyasr-relaxed.wasm \
+       https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/web/tinyasr-relaxed.wasm
+   # a language pack from https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models, e.g. Chinese:
+   curl -L -o models/zh.tzf.gz \
+       https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/zh.tzf.gz
+
 Setup:
 
 .. code-block:: sh

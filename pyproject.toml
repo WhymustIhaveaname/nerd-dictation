@@ -1,7 +1,7 @@
 [project]
 name = "nerd-dictation"
 version = "0.0.0"
-description = "Fork of nerd-dictation with cloud ASR and sherpa-onnx engines"
+description = "Fork of nerd-dictation with cloud ASR, TinyASR and sherpa-onnx engines"
 requires-python = ">=3.10"
 dependencies = [
     "numpy",
@@ -14,6 +14,8 @@ dependencies = [
 [project.optional-dependencies]
 # Local offline engine (--engine=sherpa); not installed by default.
 local = ["sherpa-onnx", "sounddevice"]
+# Local offline engine (--engine=tinyasr): runs the TinyASR WebAssembly build.
+tinyasr = ["wasmtime>=51"]
 
 [dependency-groups]
 bench = ["jiwer", "cn2an", "scipy", "websockets"]

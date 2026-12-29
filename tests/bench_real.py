@@ -5,7 +5,7 @@ Picks a fixed stratified random sample of sessions, runs every system, and rende
 page with audio players and side-by-side transcripts. Without ground truth, the "diff" column
 is the character difference vs gpt-transcribe, NOT an error rate.
 
-Usage (from nerd-dictation/, needs `uv sync --extra local --group bench`):
+Usage (from nerd-dictation/, needs `uv sync --extra local --extra tinyasr --group bench`):
     uv run --group bench python tests/bench_real.py
 Outputs go to ../asr-eval-real/ (outside the git repo: personal audio). Re-running resumes.
 """
@@ -29,7 +29,7 @@ from scipy.signal import resample_poly
 
 TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR))
-from bench_api import ZH_EN_PROMPT, cer, load_env, openai_batch  # noqa: E402
+from bench_api import ZH_EN_PROMPT, cer, load_env, openai_batch, tinyasr_local  # noqa: E402
 from bench_realtime import transcribe as realtime_transcribe  # noqa: E402
 
 ROOT = TESTS_DIR.parent  # nerd-dictation/
@@ -45,6 +45,7 @@ REF = "gpt-transcribe"
 SYSTEMS = {
     # name: (label, $/min, kind)
     "local-sherpa": ("Local sherpa-onnx (previous engine)", 0.0, "local"),
+    "tinyasr-zh": ("Local TinyASR, zh pack (latency: compute on 1 core)", 0.0, "local"),
     "gpt-transcribe": ("OpenAI gpt-transcribe", 0.0045, "batch"),
     "gpt-4o-transcribe": ("OpenAI gpt-4o-transcribe", 0.006, "batch"),
     "gpt-4o-mini-zh": ("OpenAI gpt-4o-mini-transcribe (language=zh)", 0.003, "batch"),
@@ -170,6 +171,7 @@ def make_stream():
 def runner(name):
     return {
         "local-sherpa": make_local,
+        "tinyasr-zh": lambda: make_api(tinyasr_local("zh.tzf.gz")),
         "gpt-transcribe": lambda: make_api(openai_batch("gpt-transcribe", prompt=ZH_EN_PROMPT)),
         "gpt-4o-transcribe": lambda: make_api(openai_batch("gpt-4o-transcribe", prompt=ZH_EN_PROMPT)),
         "gpt-4o-mini-zh": lambda: make_api(
@@ -271,7 +273,7 @@ tr.ref td{background:#f3f7ff}mark{background:#ffd9d9;border-radius:2px}del{color
 <p class="note">Recordings are a random sample of the voice typing debug audio, without ground truth.
 "Diff vs ref" is the character difference from <b>gpt-transcribe</b> (blue row): how different, <b>not an error rate</b>; listen to judge.
 Red background marks characters that differ from the reference (hover for the reference text), a red ∧ marks missing text.
-Latency is request start to full transcript; for streaming, end of audio to final transcript; none for the local engine.</p>
+Latency is request start to full transcript; for streaming, end of audio to final transcript; for TinyASR, compute time on one core; none for sherpa.</p>
 <table><tr><th>System</th><th>Mean diff</th><th>Median latency</th><th>$/min</th><th>Failures</th></tr>%s</table>
 %s</html>""" % (
         len(clips),

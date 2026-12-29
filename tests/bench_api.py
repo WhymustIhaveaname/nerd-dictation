@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
-"""Benchmark cloud ASR APIs on tests/test_wavs (CER and latency).
+"""Benchmark cloud ASR APIs (and local TinyASR) on tests/test_wavs (CER and latency).
 
 Usage (from nerd-dictation/):
     uv run --group bench python tests/bench_api.py              # all providers
     uv run --group bench python tests/bench_api.py oai-4o oai-mini   # selected providers
+    uv run --group bench --extra tinyasr python tests/bench_api.py tinyasr-zh   # local TinyASR
 
 OPENAI_API_KEY comes from the environment or an env file (see ENV_FILES). Results go to tests/bench_results/.
 Latency is measured from request start to full transcript, on a warm HTTP connection
 (one unscored warm-up request per provider), i.e. what a resident daemon would see.
 """
 
+import importlib.machinery
+import importlib.util
+import io
 import json
 import os
 import re
 import statistics
 import sys
 import time
+import wave
 from pathlib import Path
 from typing import Callable, Dict, List, Tuple
 
 import cn2an
 import httpx
 import jiwer
+import numpy as np
 
 TESTS_DIR = Path(__file__).resolve().parent
 WAV_DIR = TESTS_DIR / "test_wavs"
@@ -97,6 +103,39 @@ def openai_batch(model: str, language: str = "", prompt: str = "") -> Callable[[
     return make
 
 
+def load_nd():
+    """The nerd-dictation script as a module (it has no .py suffix)."""
+    loader = importlib.machinery.SourceFileLoader("nd", str(TESTS_DIR.parent / "nerd-dictation"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("nd", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def tinyasr_local(pack: str = "zh.tzf.gz") -> Callable[[], Transcriber]:
+    """Local TinyASR (``--extra tinyasr``, files in models/); latency is the compute time on this machine."""
+
+    def make() -> Transcriber:
+        nd = load_nd()
+        t = nd._TinyASRTranscriber(
+            nd.TINYASR_DEFAULT_WASM, os.path.join(nd.MODELS_DIR, pack), nd.VAD_DEFAULT_MODEL, lang=""
+        )
+        error = t.warm_up()
+        if error:
+            raise RuntimeError(error)
+
+        def run(wav: bytes) -> Tuple[str, float]:
+            with wave.open(io.BytesIO(wav)) as w:
+                assert w.getframerate() == 16000 and w.getnchannels() == 1 and w.getsampwidth() == 2
+                x = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+            t0 = time.perf_counter()
+            text = t.transcribe(x, "")
+            return text, time.perf_counter() - t0
+
+        return run
+
+    return make
+
+
 PROVIDERS: Dict[str, Callable[[], Transcriber]] = {
     "oai-whisper1": openai_batch("whisper-1", language="zh", prompt=ZH_EN_PROMPT),
     "oai-4o": openai_batch("gpt-4o-transcribe", prompt=ZH_EN_PROMPT),
@@ -105,13 +144,15 @@ PROVIDERS: Dict[str, Callable[[], Transcriber]] = {
     "oai-mini-zh": openai_batch("gpt-4o-mini-transcribe-2025-12-15", language="zh", prompt=ZH_EN_PROMPT),
     "oai-gpt-transcribe": openai_batch("gpt-transcribe", prompt=ZH_EN_PROMPT),
     "oai-gpt-transcribe-zh": openai_batch("gpt-transcribe", language="zh", prompt=ZH_EN_PROMPT),
+    "tinyasr-zh": tinyasr_local("zh.tzf.gz"),
 }
 
 
 def main(argv: List[str]) -> None:
-    load_env()
-    manifest = [m for m in json.loads((WAV_DIR / "manifest.json").read_text())]
     names = argv or list(PROVIDERS)
+    if any(name.startswith("oai-") for name in names):
+        load_env()
+    manifest = [m for m in json.loads((WAV_DIR / "manifest.json").read_text())]
     RESULTS_DIR.mkdir(exist_ok=True)
     out_path = RESULTS_DIR / time.strftime("%Y%m%d-%H%M%S.json")
     results: Dict[str, dict] = {}

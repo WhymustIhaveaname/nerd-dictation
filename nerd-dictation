@@ -1736,7 +1736,18 @@ OPENAI_DEFAULT_MODEL = "gpt-transcribe"
 # A short description helps a lot, e.g. for Mandarin mixed with English terms it took a hard sentence
 # from 7-28% CER (varying run to run) to a stable 4%.
 OPENAI_DEFAULT_PROMPT = ""
-VAD_DEFAULT_MODEL = os.path.join(os.path.dirname(os.path.realpath(__file__)), "models", "silero_vad.onnx")
+MODELS_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "models")
+VAD_DEFAULT_MODEL = os.path.join(MODELS_DIR, "silero_vad.onnx")
+# Engine "tinyasr": the same pipeline, each segment recognized locally (see _TinyASRTranscriber).
+TINYASR_DEFAULT_WASM = os.path.join(MODELS_DIR, "tinyasr-relaxed.wasm")
+TINYASR_DOWNLOAD_HINT = (
+    "download TinyASR (pinned versions; other languages: replace zh with a pack listed at "
+    "https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models):\n"
+    "  curl -L -o models/tinyasr-relaxed.wasm https://raw.githubusercontent.com/dkaraush/tinyasr/"
+    "c2e03f26442ab2e4b9e14c3919a85eede2f86d84/web/tinyasr-relaxed.wasm\n"
+    "  curl -L -o models/zh.tzf.gz https://huggingface.co/TelegramMessenger/TinyASR/resolve/"
+    "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/zh.tzf.gz"
+)
 
 _FULLWIDTH_PUNCT = (
     ("……", "..."),
@@ -2131,7 +2142,147 @@ class _OpenAITranscriber:
         return ""
 
 
-def text_from_openai_pipe(
+class _TinyASRTranscriber:
+    """
+    Local recognition with TinyASR (https://github.com/dkaraush/tinyasr), Telegram's on-device recognizer: its
+    prebuilt WebAssembly build run by wasmtime, so no compiler is needed; one thread, ~8x realtime on a laptop core.
+    The model is one language pack (``*.tzf``, or ``*.tzf.gz`` as downloaded), ~35 MiB.
+
+    Same interface as _OpenAITranscriber, except that transcribe() takes the samples instead of FLAC.
+    The wasm instance is not thread-safe: call it from one thread only.
+    """
+
+    CHUNK = 80000  # samples per tinyasr_file_push
+
+    def __init__(self, wasm_path: str, model_path: str, vad_path: str, lang: str) -> None:
+        self._paths = (wasm_path, model_path, vad_path)
+        self._lang_arg = lang
+        self._load_error = ""
+        self._x: Any = None
+        self.lang = ""
+
+    def _call(self, name: str, *args: Any) -> Any:
+        return self._x[name](self._store, *args)
+
+    def _put(self, data: bytes) -> int:
+        p = self._call("tinyasr_alloc", len(data))
+        self._mem.write(self._store, data, p)
+        return int(p)
+
+    def _str(self, p: int) -> str:
+        """The NUL-terminated UTF-8 string at ``p`` in wasm memory."""
+        out = bytearray()
+        while True:
+            chunk = self._mem.read(self._store, p, min(p + 65536, self._mem.data_len(self._store)))
+            end = chunk.find(0)
+            if end >= 0 or not chunk:
+                return (out + chunk[: max(end, 0)]).decode(errors="replace")
+            out += chunk
+            p += len(chunk)
+
+    def _load(self) -> None:
+        import gzip
+
+        import wasmtime
+
+        wasm_path, model_path, vad_path = self._paths
+        config = wasmtime.Config()
+        config.wasm_simd = True
+        config.wasm_relaxed_simd = True  # for tinyasr-relaxed.wasm (int8 dot products); tinyasr.wasm works too
+        config.cache = True  # compiled machine code is reused by later runs
+        engine = wasmtime.Engine(config)
+        self._store = wasmtime.Store(engine)
+        linker = wasmtime.Linker(engine)
+        # The module's only import: a monotonic clock in seconds.
+        linker.define_func("env", "now", wasmtime.FuncType([], [wasmtime.ValType.f64()]), time.monotonic)
+        self._x = linker.instantiate(self._store, wasmtime.Module.from_file(engine, wasm_path)).exports(self._store)
+        self._mem = self._x["memory"]
+        with open(model_path, "rb") as fh:
+            asr = fh.read()
+        if asr[:2] == b"\x1f\x8b":
+            asr = gzip.decompress(asr)
+        with open(vad_path, "rb") as fh:
+            vad = fh.read()
+        self._err = self._call("tinyasr_alloc", 1024)
+        p_asr, p_vad = self._put(asr), self._put(vad)
+        self._models = self._call("tinyasr_load", p_asr, len(asr), p_vad, len(vad), self._err, 1024)
+        self._call("tinyasr_dealloc", p_asr, len(asr))  # tinyasr_load keeps its own copy
+        self._call("tinyasr_dealloc", p_vad, len(vad))
+        if not self._models:
+            raise RuntimeError("{:s}: {:s}".format(model_path, self._str(self._err)))
+        lang = self._lang_arg or self._str(self._call("tinyasr_lang", self._models, 0))
+        self._p_lang = self._put(lang.encode() + b"\0")
+        # Check the language now rather than at the first segment (the error lists the pack's languages).
+        f = self._call("tinyasr_file_new", self._models, self._p_lang, 0, self._err, 1024)
+        if not f:
+            raise RuntimeError(self._str(self._err))
+        self.lang = self._str(self._call("tinyasr_file_lang", f))
+        self._call("tinyasr_file_free", f)
+
+    def warm_up(self) -> str:
+        """Load the model (about a second) while the user is still speaking. Returns the error, if any."""
+        # try-catch approved: the caller logs it, and transcribe() raises it again for every segment
+        try:
+            self._load()
+        except Exception as ex:
+            self._load_error = "TinyASR failed to load: {!s}".format(ex)
+        return self._load_error
+
+    def transcribe(
+        self, samples: Any, context: str, screen: str = "", attempts: Optional[List[Dict[str, Any]]] = None
+    ) -> str:
+        """
+        ``samples``: mono float32 at 16 kHz. ``screen`` biases recognition towards its rarer words (names,
+        identifiers; on real dictations it fixed 9 segments in 60 and hurt 2). ``context`` and ``attempts``
+        are not used: TinyASR takes no preceding text, and nothing is sent anywhere.
+        """
+        import json
+
+        import numpy as np
+
+        if self._x is None and not self._load_error:
+            self.warm_up()
+        if self._load_error:
+            raise RuntimeError(self._load_error)
+        f = self._call("tinyasr_file_new", self._models, self._p_lang, 0, self._err, 1024)
+        if not f:
+            raise RuntimeError(self._str(self._err))
+        owned = []
+        words: List[Dict[str, Any]] = []
+        try:
+            if screen:
+                text = screen.encode() + b"\0"
+                owned.append((self._put(text), len(text)))
+                # As the "description" (no title or caption), with the default score.
+                self._call("tinyasr_file_set_context", f, 0, owned[-1][0], 0, 0.0)
+            pcm = np.ascontiguousarray(samples, dtype=np.float32)
+            buf_len = 4 * self.CHUNK
+            owned.append((self._call("tinyasr_alloc", buf_len), buf_len))
+
+            def drain() -> None:
+                while True:
+                    result = self._call("tinyasr_file_next", f)
+                    if not result:
+                        return
+                    words.extend(json.loads(self._str(result)))
+
+            # Fed like the library's own page: 5 s chunks, ready pieces taken after each (the pieces depend on it).
+            for i in range(0, len(pcm), self.CHUNK):
+                chunk = pcm[i : i + self.CHUNK]
+                self._mem.write(self._store, chunk.tobytes(), owned[-1][0])
+                self._call("tinyasr_file_push", f, owned[-1][0], len(chunk))
+                drain()
+            self._call("tinyasr_file_finish", f)
+            drain()
+        finally:
+            self._call("tinyasr_file_free", f)
+            for p, n in owned:
+                self._call("tinyasr_dealloc", p, n)
+        # The library's rule: a space before each word unless it is joined to the previous one (CJK characters).
+        return "".join((" " if i and not w.get("join") else "") + w["text"] for i, w in enumerate(words))
+
+
+def text_from_vad_pipe(
     *,
     exit_fn: Callable[..., int],
     process_fn: Callable[[str], str],
@@ -2148,7 +2299,15 @@ def text_from_openai_pipe(
     start_timeout: float = -1.0,
     verbose: int = 0,
     debug_audio_dir: str = "",
+    engine: str = "openai",
+    tinyasr_model: str = "",
+    tinyasr_lang: str = "",
+    tinyasr_wasm: str = TINYASR_DEFAULT_WASM,
 ) -> bool:
+    """
+    Engines "openai" and "tinyasr": record, cut the audio into segments at pauses (Silero VAD) and transcribe
+    each segment as soon as it ends, with the OpenAI API (``model``, ``prompt``) or locally with TinyASR.
+    """
     # Install stop handlers first: the toggle script may send SIGUSR1 at any moment.
     stop_reason = ""
 
@@ -2172,8 +2331,18 @@ def text_from_openai_pipe(
         )
     if shutil.which("pw-record") is None:
         problems.append("pw-record not found (install PipeWire's command line tools, e.g. pipewire-utils)")
-    if not os.environ.get("OPENAI_API_KEY"):
+    if engine == "openai" and not os.environ.get("OPENAI_API_KEY"):
         problems.append("OPENAI_API_KEY is not set")
+    if engine == "tinyasr":
+        import importlib.util
+
+        if importlib.util.find_spec("wasmtime") is None:
+            problems.append("the tinyasr engine needs wasmtime: uv sync --extra tinyasr")
+        if not tinyasr_model:
+            problems.append("no TinyASR language pack given (--tinyasr-model); " + TINYASR_DOWNLOAD_HINT)
+        for path in (tinyasr_wasm, tinyasr_model):
+            if path and not os.path.isfile(path):
+                problems.append("{:s} not found; {:s}".format(path, TINYASR_DOWNLOAD_HINT))
     if problems:
         for problem in problems:
             _log("Error: " + problem)
@@ -2216,18 +2385,25 @@ def text_from_openai_pipe(
     def since_start() -> float:
         return round(time.monotonic() - t_start, 3)
 
+    if engine == "tinyasr":
+        model, prompt = "tinyasr:" + os.path.basename(tinyasr_model), ""  # TinyASR takes no prompt
     _notify("Recording")
     _log("Recording started (model={:s}).".format(model))
 
     vad = _SileroVAD(vad_model)
     agc = _AdaptiveGain(frame_s)
-    transcriber = _OpenAITranscriber(model, prompt)
+    transcriber: Any
+    if engine == "tinyasr":
+        # The model loads in the worker's warm-up, so recording and segmentation are not held up.
+        transcriber = _TinyASRTranscriber(tinyasr_wasm, tinyasr_model, vad_model, tinyasr_lang)
+    else:
+        transcriber = _OpenAITranscriber(model, prompt)
 
     def to_pcm16(samples: Any) -> Any:
         return (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16)
 
     def normalize(samples: Any) -> Any:
-        # Per-segment level normalization for the API (quiet input raises CER): the robust peak (99.9th
+        # Per-segment level normalization for recognition (quiet input raises CER): the robust peak (99.9th
         # percentile) goes to 0.7, but the true peak at most to 0.99 so that nothing clips; never
         # attenuating, at most +40 dB.
         magnitude = np.abs(samples)
@@ -2285,15 +2461,18 @@ def text_from_openai_pipe(
                 _log("Terminal context: {:d} chars from {:s}.".format(len(screen[0]), app or "no focused terminal"))
             except Exception as ex:
                 _log("Terminal context unavailable: {!r}".format(ex))
-        # Segments wait in the queue until the warm-up request returns, so its duration is recorded too.
+        # Segments wait in the queue until the warm-up (opening the connection, or loading the local model)
+        # is done, so its duration is recorded too.
         t0 = time.monotonic()
         warm_up_error = transcriber.warm_up()
         session_record["warm_up_s"] = round(time.monotonic() - t0, 3)
         if warm_up_error:
             session_record["warm_up_error"] = warm_up_error
+        if engine == "tinyasr":
+            session_record["language"] = transcriber.lang
         if warm_up_error or session_record["warm_up_s"] > 2.0:
             _log(
-                "Warm-up request took {:.1f}s{:s}.".format(
+                "Warm-up took {:.1f}s{:s}.".format(
                     session_record["warm_up_s"], " ({:s})".format(warm_up_error) if warm_up_error else ""
                 )
             )
@@ -2317,11 +2496,14 @@ def text_from_openai_pipe(
             record["attempts"] = attempts
             # try-catch approved: a failed request must not kill the session; report it and keep the audio
             try:
-                flac = to_flac(samples)
-                record["flac_kb"] = round(len(flac) / 1024, 1)
+                if engine == "tinyasr":
+                    payload = normalize(samples)
+                else:
+                    payload = to_flac(samples)
+                    record["flac_kb"] = round(len(payload) / 1024, 1)
                 t0 = time.monotonic()
                 record["sent_at_s"] = round(t0 - t_start, 3)
-                text = transcriber.transcribe(flac, record["previous"], screen[0], attempts).strip()
+                text = transcriber.transcribe(payload, record["previous"], screen[0], attempts).strip()
             except Exception as ex:
                 record["error"] = repr(ex)
                 _log("Transcription failed ({:.1f}s audio): {!r}".format(seconds, ex))
@@ -2518,6 +2700,9 @@ def main_begin(
     hotwords_score: float = 0.5,
     openai_model: str = OPENAI_DEFAULT_MODEL,
     openai_prompt: str = OPENAI_DEFAULT_PROMPT,
+    tinyasr_model: str = "",
+    tinyasr_lang: str = "",
+    tinyasr_wasm: str = TINYASR_DEFAULT_WASM,
     vad_model: str = VAD_DEFAULT_MODEL,
     vad_pause: float = 0.7,
     ascii_punctuation: bool = False,
@@ -2683,8 +2868,12 @@ def main_begin(
         # Unreachable.
         assert False
 
-    if engine == "openai":
-        found_any = text_from_openai_pipe(
+    if engine in ("openai", "tinyasr"):
+        found_any = text_from_vad_pipe(
+            engine=engine,
+            tinyasr_model=tinyasr_model,
+            tinyasr_lang=tinyasr_lang,
+            tinyasr_wasm=tinyasr_wasm,
             exit_fn=exit_fn,
             process_fn=process_fn,
             handle_fn=handle_fn,
@@ -2845,14 +3034,49 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
         default="vosk",
         dest="engine",
         type=str,
-        choices=("vosk", "sherpa", "openai"),
+        choices=("vosk", "sherpa", "openai", "tinyasr"),
         help=(
             "Speech recognition engine.\n"
             "- ``vosk`` local VOSK model (default).\n"
             "- ``sherpa`` local sherpa-onnx streaming model (needs the ``local`` extra).\n"
             "- ``openai`` OpenAI transcription API, one request per pause-delimited segment.\n"
-            "  Reads ``OPENAI_API_KEY`` and optional ``OPENAI_BASE_URL`` from the environment."
+            "  Reads ``OPENAI_API_KEY`` and optional ``OPENAI_BASE_URL`` from the environment.\n"
+            "- ``tinyasr`` Telegram's TinyASR, offline, one language pack per run (needs the ``tinyasr``\n"
+            "  extra and ``--tinyasr-model``); segments as with ``openai``."
         ),
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--tinyasr-model",
+        dest="tinyasr_model",
+        default="",
+        type=str,
+        metavar="FILE",
+        help="TinyASR language pack (``*.tzf`` or ``*.tzf.gz``) for ``--engine=tinyasr``.",
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--tinyasr-lang",
+        dest="tinyasr_lang",
+        default="",
+        type=str,
+        metavar="CODE",
+        help=(
+            "Language to recognize with ``--engine=tinyasr``, one of the pack's (e.g. ``zh-Hant`` with\n"
+            "``zh.tzf.gz``; default: the pack's first). English words said inside the speech are kept."
+        ),
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--tinyasr-wasm",
+        dest="tinyasr_wasm",
+        default=TINYASR_DEFAULT_WASM,
+        type=str,
+        metavar="FILE",
+        help="TinyASR WebAssembly build for ``--engine=tinyasr`` (default: %(default)s).",
         required=False,
     )
 
@@ -2885,7 +3109,7 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
         default=0.7,
         type=float,
         metavar="SECONDS",
-        help="Silence that ends a segment and sends it for transcription (``--engine=openai``, default: %(default)s).",
+        help="Silence that ends a segment, which is then transcribed (``openai``/``tinyasr``, default: %(default)s).",
         required=False,
     )
 
@@ -2895,7 +3119,7 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
         default=VAD_DEFAULT_MODEL,
         type=str,
         metavar="FILE",
-        help="Silero VAD ONNX model used by ``--engine=openai``.",
+        help="Silero VAD ONNX model used by ``--engine=openai`` and ``tinyasr``.",
         required=False,
     )
 
@@ -2906,7 +3130,7 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
         action="store_true",
         help=(
             "Convert full-width punctuation to ASCII followed by a space, and put spaces between\n"
-            "CJK and Latin letters or digits (``--engine=openai``)."
+            "CJK and Latin letters or digits (``--engine=openai`` and ``tinyasr``)."
         ),
         required=False,
     )
@@ -2918,7 +3142,7 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
         action="store_true",
         help=(
             "Do not end the dictation with a period: a segment's final period is held back and only typed\n"
-            "when the next segment follows (``--engine=openai``). Question and exclamation marks are kept."
+            "when the next segment follows (``openai``, ``tinyasr``). Question and exclamation marks are kept."
         ),
         required=False,
     )
@@ -2931,7 +3155,7 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
         help=(
             "When the focused window is a terminal (read via AT-SPI, e.g. Ptyxis), send the text on its screen\n"
             "as context with each segment, so names and identifiers on screen are spelled correctly.\n"
-            "Secrets (API keys, tokens, long hashes) are redacted first (``--engine=openai``)."
+            "Secrets (API keys, tokens, long hashes) are redacted first (``openai``; ``tinyasr`` uses it locally)."
         ),
         required=False,
     )
@@ -3057,7 +3281,7 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
         type=float,
         metavar="SECONDS",
         help=(
-            "With ``--engine=openai``: how long to wait for the first speech before giving up\n"
+            "With ``--engine=openai`` or ``tinyasr``: how long to wait for the first speech before giving up\n"
             "(default: the same as ``--timeout``)."
         ),
         required=False,
@@ -3347,6 +3571,9 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
             hotwords_score=args.hotwords_score,
             openai_model=args.openai_model,
             openai_prompt=args.openai_prompt,
+            tinyasr_model=args.tinyasr_model,
+            tinyasr_lang=args.tinyasr_lang,
+            tinyasr_wasm=args.tinyasr_wasm,
             vad_model=args.vad_model,
             vad_pause=args.vad_pause,
             ascii_punctuation=args.ascii_punctuation,
