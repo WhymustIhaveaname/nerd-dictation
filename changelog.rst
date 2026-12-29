@@ -3,6 +3,9 @@
 Changelog
 #########
 
+- 2026/12/29: ``--engine=tinyasr`` can use TinyASR's native library (optional, built by ``tinyasr-build.sh`` into
+  ``models/libtinyasr.so``, used when present): multi-threaded (``--tinyasr-threads``, default 4), a 6 s segment in
+  0.16 s instead of 0.9 s with the WebAssembly build; ``--tinyasr-lib`` for another location.
 - 2026/12/29: Add ``--engine=tinyasr``: offline recognition with Telegram's TinyASR (its WebAssembly build run by
   wasmtime, extra ``tinyasr``), in the same segmenting pipeline as ``openai`` (``text_from_openai_pipe`` is now
   ``text_from_vad_pipe``). New options ``--tinyasr-model``, ``--tinyasr-lang``, ``--tinyasr-wasm``;

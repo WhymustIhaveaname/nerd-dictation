@@ -1740,6 +1740,8 @@ MODELS_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "models")
 VAD_DEFAULT_MODEL = os.path.join(MODELS_DIR, "silero_vad.onnx")
 # Engine "tinyasr": the same pipeline, each segment recognized locally (see _TinyASRTranscriber).
 TINYASR_DEFAULT_WASM = os.path.join(MODELS_DIR, "tinyasr-relaxed.wasm")
+# Optional native build (tinyasr-build.sh), used instead of the WebAssembly build when present.
+TINYASR_DEFAULT_LIB = os.path.join(MODELS_DIR, "libtinyasr.so")
 TINYASR_DOWNLOAD_HINT = (
     "download TinyASR (pinned versions; other languages: replace zh with a pack listed at "
     "https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models):\n"
@@ -2142,32 +2144,36 @@ class _OpenAITranscriber:
         return ""
 
 
-class _TinyASRTranscriber:
-    """
-    Local recognition with TinyASR (https://github.com/dkaraush/tinyasr), Telegram's on-device recognizer: its
-    prebuilt WebAssembly build run by wasmtime, so no compiler is needed; one thread, ~8x realtime on a laptop core.
-    The model is one language pack (``*.tzf``, or ``*.tzf.gz`` as downloaded), ~35 MiB.
+class _TinyASRWasm:
+    """TinyASR's C API in its prebuilt WebAssembly build, run by wasmtime: no compiler needed, one thread."""
 
-    Same interface as _OpenAITranscriber, except that transcribe() takes the samples instead of FLAC.
-    The wasm instance is not thread-safe: call it from one thread only.
-    """
+    def __init__(self, wasm_path: str) -> None:
+        import wasmtime
 
-    CHUNK = 80000  # samples per tinyasr_file_push
-
-    def __init__(self, wasm_path: str, model_path: str, vad_path: str, lang: str) -> None:
-        self._paths = (wasm_path, model_path, vad_path)
-        self._lang_arg = lang
-        self._load_error = ""
-        self._x: Any = None
-        self.lang = ""
+        config = wasmtime.Config()
+        config.wasm_simd = True
+        config.wasm_relaxed_simd = True  # for tinyasr-relaxed.wasm (int8 dot products); tinyasr.wasm works too
+        config.cache = True  # compiled machine code is reused by later runs
+        engine = wasmtime.Engine(config)
+        self._store = wasmtime.Store(engine)
+        linker = wasmtime.Linker(engine)
+        # The module's only import: a monotonic clock in seconds.
+        linker.define_func("env", "now", wasmtime.FuncType([], [wasmtime.ValType.f64()]), time.monotonic)
+        self._x = linker.instantiate(self._store, wasmtime.Module.from_file(engine, wasm_path)).exports(self._store)
+        self._mem = self._x["memory"]
+        self._err = self._call("tinyasr_alloc", 1024)
+        self._buf = self._call("tinyasr_alloc", 4 * _TinyASRTranscriber.CHUNK)  # audio being pushed
+        self._owned: Dict[int, List[Tuple[int, int]]] = {}  # file -> its strings in wasm memory (pointer, size)
+        self._models = 0
+        self.description = "WebAssembly, 1 thread"
 
     def _call(self, name: str, *args: Any) -> Any:
         return self._x[name](self._store, *args)
 
-    def _put(self, data: bytes) -> int:
+    def _put(self, data: bytes) -> Tuple[int, int]:
         p = self._call("tinyasr_alloc", len(data))
         self._mem.write(self._store, data, p)
-        return int(p)
+        return int(p), len(data)
 
     def _str(self, p: int) -> str:
         """The NUL-terminated UTF-8 string at ``p`` in wasm memory."""
@@ -2180,47 +2186,172 @@ class _TinyASRTranscriber:
             out += chunk
             p += len(chunk)
 
+    def load(self, asr: bytes, vad: bytes, threads: int) -> str:
+        """Returns the error ("" when loaded)."""
+        (p_asr, n_asr), (p_vad, n_vad) = self._put(asr), self._put(vad)
+        self._models = self._call("tinyasr_load", p_asr, n_asr, p_vad, n_vad, self._err, 1024)
+        self._call("tinyasr_dealloc", p_asr, n_asr)  # tinyasr_load keeps its own copy
+        self._call("tinyasr_dealloc", p_vad, n_vad)
+        return "" if self._models else self._str(self._err)
+
+    def lang(self, i: int) -> str:
+        return self._str(self._call("tinyasr_lang", self._models, i))
+
+    def file_new(self, lang: str, context: str) -> Tuple[int, str]:
+        """A recognition of one recording, or 0 and the error."""
+        owned = [self._put(lang.encode() + b"\0")]
+        f = self._call("tinyasr_file_new", self._models, owned[0][0], 0, self._err, 1024)
+        if f and context:
+            owned.append(self._put(context.encode() + b"\0"))
+            # As the "description" (no title or caption), with the default score.
+            self._call("tinyasr_file_set_context", f, 0, owned[-1][0], 0, 0.0)
+        self._owned[f] = owned
+        if not f:
+            error = self._str(self._err)
+            self.file_free(0)
+            return 0, error
+        return f, ""
+
+    def push(self, f: int, chunk: Any) -> None:
+        self._mem.write(self._store, chunk.tobytes(), self._buf)
+        self._call("tinyasr_file_push", f, self._buf, len(chunk))
+
+    def finish(self, f: int) -> None:
+        self._call("tinyasr_file_finish", f)
+
+    def next(self, f: int) -> Optional[str]:
+        p = self._call("tinyasr_file_next", f)
+        return self._str(p) if p else None
+
+    def file_lang(self, f: int) -> str:
+        return self._str(self._call("tinyasr_file_lang", f))
+
+    def file_free(self, f: int) -> None:
+        if f:
+            self._call("tinyasr_file_free", f)
+        for p, n in self._owned.pop(f, []):
+            self._call("tinyasr_dealloc", p, n)
+
+
+class _TinyASRNative:
+    """TinyASR's C API in a native shared library (built by tinyasr-build.sh), with the library's own threads."""
+
+    def __init__(self, lib_path: str) -> None:
+        import ctypes
+
+        self._float_p = ctypes.POINTER(ctypes.c_float)
+        lib = ctypes.CDLL(lib_path)
+        ptr, size, text, u32 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_uint32
+        for name, restype, argtypes in (
+            ("tinyasr_load", ptr, [text, size, text, size, text, size]),
+            ("tinyasr_set_threads", None, [ptr, u32]),
+            ("tinyasr_lang", text, [ptr, u32]),
+            ("tinyasr_file_new", ptr, [ptr, text, u32, text, size]),
+            ("tinyasr_file_set_context", None, [ptr, text, text, text, ctypes.c_float]),
+            ("tinyasr_file_push", None, [ptr, self._float_p, size]),
+            ("tinyasr_file_finish", None, [ptr]),
+            ("tinyasr_file_next", text, [ptr]),
+            ("tinyasr_file_lang", text, [ptr]),
+            ("tinyasr_file_free", None, [ptr]),
+        ):
+            fn = getattr(lib, name)
+            fn.restype, fn.argtypes = restype, argtypes
+        self._lib = lib
+        self._err = ctypes.create_string_buffer(1024)
+        self._keep: Dict[int, List[bytes]] = {}  # file -> strings passed to it, alive until it is freed
+        self._models: Optional[int] = None
+        self.description = "native"
+
+    def load(self, asr: bytes, vad: bytes, threads: int) -> str:
+        self._models = self._lib.tinyasr_load(asr, len(asr), vad, len(vad), self._err, len(self._err))
+        if not self._models:
+            return self._err.value.decode(errors="replace")
+        self._lib.tinyasr_set_threads(self._models, threads)
+        self.description = "native, {:d} threads".format(threads)
+        return ""
+
+    def lang(self, i: int) -> str:
+        return (self._lib.tinyasr_lang(self._models, i) or b"").decode(errors="replace")
+
+    def file_new(self, lang: str, context: str) -> Tuple[int, str]:
+        keep = [lang.encode()]
+        f = self._lib.tinyasr_file_new(self._models, keep[0], 0, self._err, len(self._err))
+        if not f:
+            return 0, self._err.value.decode(errors="replace")
+        if context:
+            keep.append(context.encode())
+            self._lib.tinyasr_file_set_context(f, None, keep[-1], None, 0.0)
+        self._keep[f] = keep
+        return f, ""
+
+    def push(self, f: int, chunk: Any) -> None:
+        self._lib.tinyasr_file_push(f, chunk.ctypes.data_as(self._float_p), len(chunk))
+
+    def finish(self, f: int) -> None:
+        self._lib.tinyasr_file_finish(f)
+
+    def next(self, f: int) -> Optional[str]:
+        result = self._lib.tinyasr_file_next(f)
+        return result.decode(errors="replace") if result else None
+
+    def file_lang(self, f: int) -> str:
+        return (self._lib.tinyasr_file_lang(f) or b"").decode(errors="replace")
+
+    def file_free(self, f: int) -> None:
+        self._lib.tinyasr_file_free(f)
+        self._keep.pop(f, None)
+
+
+class _TinyASRTranscriber:
+    """
+    Local recognition with TinyASR (https://github.com/dkaraush/tinyasr), Telegram's on-device recognizer.
+    The model is one language pack (``*.tzf``, or ``*.tzf.gz`` as downloaded), ~35 MiB. It runs either
+    - natively when ``lib_path`` is given (the library built by tinyasr-build.sh): multi-threaded; on an
+      i9-13900H laptop ~23x realtime with 1 thread, ~56x with 4, ~63x with its 6 performance cores, or
+    - as its prebuilt WebAssembly build under wasmtime (extra ``tinyasr``): no compiler needed, ~8x realtime.
+    The two give the same text up to a rare word (their SIMD kernels round differently).
+
+    Same interface as _OpenAITranscriber, except that transcribe() takes the samples instead of FLAC.
+    Not thread-safe: call it from one thread only.
+    """
+
+    CHUNK = 80000  # samples per tinyasr_file_push
+
+    def __init__(
+        self, wasm_path: str, model_path: str, vad_path: str, lang: str, lib_path: str = "", threads: int = 4
+    ) -> None:
+        self._paths = (wasm_path, model_path, vad_path, lib_path)
+        self._lang_arg = lang
+        self._threads = max(1, threads)
+        self._load_error = ""
+        self._b: Any = None
+        self.lang = ""
+        self.backend = ""
+
     def _load(self) -> None:
         import gzip
 
-        import wasmtime
-
-        wasm_path, model_path, vad_path = self._paths
-        config = wasmtime.Config()
-        config.wasm_simd = True
-        config.wasm_relaxed_simd = True  # for tinyasr-relaxed.wasm (int8 dot products); tinyasr.wasm works too
-        config.cache = True  # compiled machine code is reused by later runs
-        engine = wasmtime.Engine(config)
-        self._store = wasmtime.Store(engine)
-        linker = wasmtime.Linker(engine)
-        # The module's only import: a monotonic clock in seconds.
-        linker.define_func("env", "now", wasmtime.FuncType([], [wasmtime.ValType.f64()]), time.monotonic)
-        self._x = linker.instantiate(self._store, wasmtime.Module.from_file(engine, wasm_path)).exports(self._store)
-        self._mem = self._x["memory"]
+        wasm_path, model_path, vad_path, lib_path = self._paths
+        b: Any = _TinyASRNative(lib_path) if lib_path else _TinyASRWasm(wasm_path)
         with open(model_path, "rb") as fh:
             asr = fh.read()
         if asr[:2] == b"\x1f\x8b":
             asr = gzip.decompress(asr)
         with open(vad_path, "rb") as fh:
             vad = fh.read()
-        self._err = self._call("tinyasr_alloc", 1024)
-        p_asr, p_vad = self._put(asr), self._put(vad)
-        self._models = self._call("tinyasr_load", p_asr, len(asr), p_vad, len(vad), self._err, 1024)
-        self._call("tinyasr_dealloc", p_asr, len(asr))  # tinyasr_load keeps its own copy
-        self._call("tinyasr_dealloc", p_vad, len(vad))
-        if not self._models:
-            raise RuntimeError("{:s}: {:s}".format(model_path, self._str(self._err)))
-        lang = self._lang_arg or self._str(self._call("tinyasr_lang", self._models, 0))
-        self._p_lang = self._put(lang.encode() + b"\0")
+        error = b.load(asr, vad, self._threads)
+        if error:
+            raise RuntimeError("{:s}: {:s}".format(model_path, error))
         # Check the language now rather than at the first segment (the error lists the pack's languages).
-        f = self._call("tinyasr_file_new", self._models, self._p_lang, 0, self._err, 1024)
-        if not f:
-            raise RuntimeError(self._str(self._err))
-        self.lang = self._str(self._call("tinyasr_file_lang", f))
-        self._call("tinyasr_file_free", f)
+        f, error = b.file_new(self._lang_arg or b.lang(0), "")
+        if error:
+            raise RuntimeError(error)
+        self.lang = b.file_lang(f)
+        b.file_free(f)
+        self._b, self.backend = b, b.description
 
     def warm_up(self) -> str:
-        """Load the model (about a second) while the user is still speaking. Returns the error, if any."""
+        """Load the model (0.2 s native, 0.7 s WebAssembly) while the user is still speaking. Returns the error."""
         # try-catch approved: the caller logs it, and transcribe() raises it again for every segment
         try:
             self._load()
@@ -2240,44 +2371,30 @@ class _TinyASRTranscriber:
 
         import numpy as np
 
-        if self._x is None and not self._load_error:
+        if self._b is None and not self._load_error:
             self.warm_up()
         if self._load_error:
             raise RuntimeError(self._load_error)
-        f = self._call("tinyasr_file_new", self._models, self._p_lang, 0, self._err, 1024)
-        if not f:
-            raise RuntimeError(self._str(self._err))
-        owned = []
+        b = self._b
+        f, error = b.file_new(self.lang, screen)
+        if error:
+            raise RuntimeError(error)
         words: List[Dict[str, Any]] = []
+
+        def drain() -> None:
+            while (result := b.next(f)) is not None:
+                words.extend(json.loads(result))
+
         try:
-            if screen:
-                text = screen.encode() + b"\0"
-                owned.append((self._put(text), len(text)))
-                # As the "description" (no title or caption), with the default score.
-                self._call("tinyasr_file_set_context", f, 0, owned[-1][0], 0, 0.0)
             pcm = np.ascontiguousarray(samples, dtype=np.float32)
-            buf_len = 4 * self.CHUNK
-            owned.append((self._call("tinyasr_alloc", buf_len), buf_len))
-
-            def drain() -> None:
-                while True:
-                    result = self._call("tinyasr_file_next", f)
-                    if not result:
-                        return
-                    words.extend(json.loads(self._str(result)))
-
             # Fed like the library's own page: 5 s chunks, ready pieces taken after each (the pieces depend on it).
             for i in range(0, len(pcm), self.CHUNK):
-                chunk = pcm[i : i + self.CHUNK]
-                self._mem.write(self._store, chunk.tobytes(), owned[-1][0])
-                self._call("tinyasr_file_push", f, owned[-1][0], len(chunk))
+                b.push(f, np.ascontiguousarray(pcm[i : i + self.CHUNK]))
                 drain()
-            self._call("tinyasr_file_finish", f)
+            b.finish(f)
             drain()
         finally:
-            self._call("tinyasr_file_free", f)
-            for p, n in owned:
-                self._call("tinyasr_dealloc", p, n)
+            b.file_free(f)
         # The library's rule: a space before each word unless it is joined to the previous one (CJK characters).
         return "".join((" " if i and not w.get("join") else "") + w["text"] for i, w in enumerate(words))
 
@@ -2303,10 +2420,13 @@ def text_from_vad_pipe(
     tinyasr_model: str = "",
     tinyasr_lang: str = "",
     tinyasr_wasm: str = TINYASR_DEFAULT_WASM,
+    tinyasr_lib: str = "",
+    tinyasr_threads: int = 4,
 ) -> bool:
     """
     Engines "openai" and "tinyasr": record, cut the audio into segments at pauses (Silero VAD) and transcribe
-    each segment as soon as it ends, with the OpenAI API (``model``, ``prompt``) or locally with TinyASR.
+    each segment as soon as it ends, with the OpenAI API (``model``, ``prompt``) or locally with TinyASR
+    (its native library ``tinyasr_lib``, by default models/libtinyasr.so if built, else the WebAssembly build).
     """
     # Install stop handlers first: the toggle script may send SIGUSR1 at any moment.
     stop_reason = ""
@@ -2336,11 +2456,17 @@ def text_from_vad_pipe(
     if engine == "tinyasr":
         import importlib.util
 
-        if importlib.util.find_spec("wasmtime") is None:
-            problems.append("the tinyasr engine needs wasmtime: uv sync --extra tinyasr")
+        if not tinyasr_lib and os.path.isfile(TINYASR_DEFAULT_LIB):
+            tinyasr_lib = TINYASR_DEFAULT_LIB
+        if tinyasr_lib and not os.path.isfile(tinyasr_lib):
+            problems.append("{:s} not found (build it with tinyasr-build.sh)".format(tinyasr_lib))
+        if not tinyasr_lib and importlib.util.find_spec("wasmtime") is None:
+            problems.append(
+                "the tinyasr engine needs wasmtime (uv sync --extra tinyasr) or its native library (tinyasr-build.sh)"
+            )
         if not tinyasr_model:
             problems.append("no TinyASR language pack given (--tinyasr-model); " + TINYASR_DOWNLOAD_HINT)
-        for path in (tinyasr_wasm, tinyasr_model):
+        for path in (tinyasr_model,) if tinyasr_lib else (tinyasr_wasm, tinyasr_model):
             if path and not os.path.isfile(path):
                 problems.append("{:s} not found; {:s}".format(path, TINYASR_DOWNLOAD_HINT))
     if problems:
@@ -2395,7 +2521,9 @@ def text_from_vad_pipe(
     transcriber: Any
     if engine == "tinyasr":
         # The model loads in the worker's warm-up, so recording and segmentation are not held up.
-        transcriber = _TinyASRTranscriber(tinyasr_wasm, tinyasr_model, vad_model, tinyasr_lang)
+        transcriber = _TinyASRTranscriber(
+            tinyasr_wasm, tinyasr_model, vad_model, tinyasr_lang, lib_path=tinyasr_lib, threads=tinyasr_threads
+        )
     else:
         transcriber = _OpenAITranscriber(model, prompt)
 
@@ -2469,7 +2597,7 @@ def text_from_vad_pipe(
         if warm_up_error:
             session_record["warm_up_error"] = warm_up_error
         if engine == "tinyasr":
-            session_record["language"] = transcriber.lang
+            session_record.update(language=transcriber.lang, tinyasr_backend=transcriber.backend)
         if warm_up_error or session_record["warm_up_s"] > 2.0:
             _log(
                 "Warm-up took {:.1f}s{:s}.".format(
@@ -2703,6 +2831,8 @@ def main_begin(
     tinyasr_model: str = "",
     tinyasr_lang: str = "",
     tinyasr_wasm: str = TINYASR_DEFAULT_WASM,
+    tinyasr_lib: str = "",
+    tinyasr_threads: int = 4,
     vad_model: str = VAD_DEFAULT_MODEL,
     vad_pause: float = 0.7,
     ascii_punctuation: bool = False,
@@ -2874,6 +3004,8 @@ def main_begin(
             tinyasr_model=tinyasr_model,
             tinyasr_lang=tinyasr_lang,
             tinyasr_wasm=tinyasr_wasm,
+            tinyasr_lib=tinyasr_lib,
+            tinyasr_threads=tinyasr_threads,
             exit_fn=exit_fn,
             process_fn=process_fn,
             handle_fn=handle_fn,
@@ -3077,6 +3209,32 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
         type=str,
         metavar="FILE",
         help="TinyASR WebAssembly build for ``--engine=tinyasr`` (default: %(default)s).",
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--tinyasr-lib",
+        dest="tinyasr_lib",
+        default="",
+        type=str,
+        metavar="FILE",
+        help=(
+            "TinyASR native library built by ``tinyasr-build.sh``: multi-threaded, several times faster than the\n"
+            "WebAssembly build (default: ``models/libtinyasr.so`` when it exists, else the WebAssembly build)."
+        ),
+        required=False,
+    )
+
+    subparse.add_argument(
+        "--tinyasr-threads",
+        dest="tinyasr_threads",
+        default=4,
+        type=int,
+        metavar="N",
+        help=(
+            "Threads for the TinyASR native library (default: %(default)s). More than the CPU's performance\n"
+            "cores is slower: each step waits for its slowest thread."
+        ),
         required=False,
     )
 
@@ -3574,6 +3732,8 @@ def argparse_create_begin(subparsers: "argparse._SubParsersAction[argparse.Argum
             tinyasr_model=args.tinyasr_model,
             tinyasr_lang=args.tinyasr_lang,
             tinyasr_wasm=args.tinyasr_wasm,
+            tinyasr_lib=args.tinyasr_lib,
+            tinyasr_threads=args.tinyasr_threads,
             vad_model=args.vad_model,
             vad_pause=args.vad_pause,
             ascii_punctuation=args.ascii_punctuation,

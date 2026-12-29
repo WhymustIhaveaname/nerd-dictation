@@ -112,16 +112,21 @@ def load_nd():
 
 
 def tinyasr_local(pack: str = "zh.tzf.gz") -> Callable[[], Transcriber]:
-    """Local TinyASR (``--extra tinyasr``, files in models/); latency is the compute time on this machine."""
+    """
+    Local TinyASR (files in models/), like ``--engine=tinyasr``: the native library if built (tinyasr-build.sh,
+    4 threads), else the WebAssembly build (``--extra tinyasr``). Latency is the compute time on this machine.
+    """
 
     def make() -> Transcriber:
         nd = load_nd()
+        lib = nd.TINYASR_DEFAULT_LIB if os.path.isfile(nd.TINYASR_DEFAULT_LIB) else ""
         t = nd._TinyASRTranscriber(
-            nd.TINYASR_DEFAULT_WASM, os.path.join(nd.MODELS_DIR, pack), nd.VAD_DEFAULT_MODEL, lang=""
+            nd.TINYASR_DEFAULT_WASM, os.path.join(nd.MODELS_DIR, pack), nd.VAD_DEFAULT_MODEL, lang="", lib_path=lib
         )
         error = t.warm_up()
         if error:
             raise RuntimeError(error)
+        print("TinyASR:", t.backend, flush=True)
 
         def run(wav: bytes) -> Tuple[str, float]:
             with wave.open(io.BytesIO(wav)) as w:

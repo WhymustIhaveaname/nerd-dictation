@@ -45,7 +45,7 @@ REF = "gpt-transcribe"
 SYSTEMS = {
     # name: (label, $/min, kind)
     "local-sherpa": ("Local sherpa-onnx (previous engine)", 0.0, "local"),
-    "tinyasr-zh": ("Local TinyASR, zh pack (latency: compute on 1 core)", 0.0, "local"),
+    "tinyasr-zh": ("Local TinyASR, zh pack (latency: compute time on this machine)", 0.0, "local"),
     "gpt-transcribe": ("OpenAI gpt-transcribe", 0.0045, "batch"),
     "gpt-4o-transcribe": ("OpenAI gpt-4o-transcribe", 0.006, "batch"),
     "gpt-4o-mini-zh": ("OpenAI gpt-4o-mini-transcribe (language=zh)", 0.003, "batch"),
@@ -273,7 +273,7 @@ tr.ref td{background:#f3f7ff}mark{background:#ffd9d9;border-radius:2px}del{color
 <p class="note">Recordings are a random sample of the voice typing debug audio, without ground truth.
 "Diff vs ref" is the character difference from <b>gpt-transcribe</b> (blue row): how different, <b>not an error rate</b>; listen to judge.
 Red background marks characters that differ from the reference (hover for the reference text), a red ∧ marks missing text.
-Latency is request start to full transcript; for streaming, end of audio to final transcript; for TinyASR, compute time on one core; none for sherpa.</p>
+Latency is request start to full transcript; for streaming, end of audio to final transcript; for TinyASR, compute time on this machine; none for sherpa.</p>
 <table><tr><th>System</th><th>Mean diff</th><th>Median latency</th><th>$/min</th><th>Failures</th></tr>%s</table>
 %s</html>""" % (
         len(clips),

@@ -41,6 +41,11 @@ Set ``ENGINE=tinyasr`` and ``TINYASR_MODEL`` in the config, after:
    curl -L -o models/zh.tzf.gz \
        https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/zh.tzf.gz
 
+Optionally, with Rust >= 1.85 installed, ``./tinyasr-build.sh`` builds TinyASR's native library into
+``models/libtinyasr.so``, which is then used instead of the WebAssembly build (wasmtime is no longer needed).
+It is multi-threaded (``--tinyasr-threads``, default 4): on an i9-13900H laptop a 6 s segment takes 0.16 s
+instead of 0.9 s, faster than the round trip to OpenAI.
+
 Setup:
 
 .. code-block:: sh
