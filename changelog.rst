@@ -3,6 +3,10 @@
 Changelog
 #########
 
+- 2026/12/29: Timing in the log and the debug JSON, to locate slow dictations: per segment the time it was
+  queued, sent and pasted, the FLAC size, every HTTP attempt (duration, status or error, OpenAI's own processing
+  time from ``openai-processing-ms``); per session the warm-up request and the time from stop to done.
+  Retries, slow warm-ups and slow pastes are logged.
 - 2026/12/28: Add ``--start-timeout`` (wait for the first speech; was a hardcoded minimum of 8 s).
   ``voice-typing.sh`` defaults: ``TIMEOUT=3`` (was 5) and ``START_TIMEOUT=5``.
 - 2026/12/26: The per-session debug JSON also records the input source (microphone) used.

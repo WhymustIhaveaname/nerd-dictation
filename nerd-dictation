@@ -2058,15 +2058,27 @@ class _OpenAITranscriber:
             headers={"Authorization": "Bearer " + key},
         )
 
-    def warm_up(self) -> None:
-        """Open the TLS connection while the user is still speaking (free metadata request)."""
+    def warm_up(self) -> str:
+        """
+        Open the TLS connection while the user is still speaking (free metadata request).
+        Returns the error, if any, for the debug log.
+        """
         # try-catch approved: warm-up is an optimization, a failure here is reported by the real request
         try:
             self._client.get(self._base + "/models/" + self._model)
-        except self._httpx.HTTPError:
-            pass
+        except self._httpx.HTTPError as ex:
+            return repr(ex)
+        return ""
 
-    def transcribe(self, audio: bytes, context: str, screen: str = "") -> str:
+    def transcribe(
+        self, audio: bytes, context: str, screen: str = "", attempts: Optional[List[Dict[str, Any]]] = None
+    ) -> str:
+        """
+        ``attempts``, if given, receives one record per HTTP request: its duration, the HTTP status or the
+        error, and OpenAI's own processing time (``server_ms``), which tells network delays from server delays.
+        """
+        if attempts is None:
+            attempts = []
         data = {"model": self._model, "response_format": "json"}
         prompt = self._prompt
         if screen:
@@ -2080,6 +2092,7 @@ class _OpenAITranscriber:
         if prompt:
             data["prompt"] = prompt
         for attempt in range(2):
+            t0 = time.monotonic()
             # try-catch approved: one retry on network errors and 429/5xx, then the caller reports the failure
             try:
                 r = self._client.post(
@@ -2087,11 +2100,18 @@ class _OpenAITranscriber:
                     files={"file": ("speech.flac", audio, "audio/flac")},
                     data=data,
                 )
+                info: Dict[str, Any] = {"s": round(time.monotonic() - t0, 3), "status": r.status_code}
+                server_ms = r.headers.get("openai-processing-ms", "")
+                if server_ms.isdigit():
+                    info["server_ms"] = int(server_ms)
+                attempts.append(info)
                 if r.status_code == 429 or r.status_code >= 500:
                     raise self._httpx.HTTPStatusError("HTTP %d" % r.status_code, request=r.request, response=r)
                 r.raise_for_status()
                 return str(r.json().get("text", ""))
             except (self._httpx.TransportError, self._httpx.HTTPStatusError) as ex:
+                if isinstance(ex, self._httpx.TransportError):
+                    attempts.append({"s": round(time.monotonic() - t0, 3), "error": repr(ex)})
                 retryable = (
                     isinstance(ex, self._httpx.TransportError)
                     or ex.response.status_code == 429
@@ -2101,6 +2121,12 @@ class _OpenAITranscriber:
                     if isinstance(ex, self._httpx.HTTPStatusError):
                         raise RuntimeError("HTTP {:d}: {:s}".format(ex.response.status_code, ex.response.text[:200]))
                     raise
+                failed = attempts[-1]
+                _log(
+                    "Request failed after {:.1f}s ({:s}), retrying.".format(
+                        failed["s"], failed.get("error") or "HTTP {:d}".format(failed.get("status", 0))
+                    )
+                )
                 time.sleep(0.5)
         return ""
 
@@ -2184,6 +2210,12 @@ def text_from_openai_pipe(
 
     capture = _PipeWireCapture(sample_rate, audio_callback)
     capture.start()
+    # Timeline in the debug JSON: event times in seconds since recording started.
+    t_start = time.monotonic()
+
+    def since_start() -> float:
+        return round(time.monotonic() - t_start, 3)
+
     _notify("Recording")
     _log("Recording started (model={:s}).".format(model))
 
@@ -2253,23 +2285,43 @@ def text_from_openai_pipe(
                 _log("Terminal context: {:d} chars from {:s}.".format(len(screen[0]), app or "no focused terminal"))
             except Exception as ex:
                 _log("Terminal context unavailable: {!r}".format(ex))
-        transcriber.warm_up()
+        # Segments wait in the queue until the warm-up request returns, so its duration is recorded too.
+        t0 = time.monotonic()
+        warm_up_error = transcriber.warm_up()
+        session_record["warm_up_s"] = round(time.monotonic() - t0, 3)
+        if warm_up_error:
+            session_record["warm_up_error"] = warm_up_error
+        if warm_up_error or session_record["warm_up_s"] > 2.0:
+            _log(
+                "Warm-up request took {:.1f}s{:s}.".format(
+                    session_record["warm_up_s"], " ({:s})".format(warm_up_error) if warm_up_error else ""
+                )
+            )
         while True:
             item = segment_queue.get()
             if item is None:
                 return
-            samples, offset_s = item
+            samples, offset_s, queued_at = item
             seconds = len(samples) / sample_rate
-            record: Dict[str, Any] = {"offset_s": round(offset_s, 2), "audio_s": round(seconds, 2)}
+            record: Dict[str, Any] = {
+                "offset_s": round(offset_s, 2),
+                "audio_s": round(seconds, 2),
+                "queued_at_s": round(queued_at - t_start, 3),
+            }
             session_record["segments"].append(record)
             if cancelled:
                 record["cancelled"] = True
                 continue
             record["previous"] = "".join(session_text)[-200:]
-            t0 = time.monotonic()
+            attempts: List[Dict[str, Any]] = []
+            record["attempts"] = attempts
             # try-catch approved: a failed request must not kill the session; report it and keep the audio
             try:
-                text = transcriber.transcribe(to_flac(samples), record["previous"], screen[0]).strip()
+                flac = to_flac(samples)
+                record["flac_kb"] = round(len(flac) / 1024, 1)
+                t0 = time.monotonic()
+                record["sent_at_s"] = round(t0 - t_start, 3)
+                text = transcriber.transcribe(flac, record["previous"], screen[0], attempts).strip()
             except Exception as ex:
                 record["error"] = repr(ex)
                 _log("Transcription failed ({:.1f}s audio): {!r}".format(seconds, ex))
@@ -2278,8 +2330,19 @@ def text_from_openai_pipe(
                     debug_save_audio_session(debug_audio_dir, [to_pcm16(samples).tobytes()], sample_rate, 2)
                 continue
             audio_seconds_sent[0] += seconds
-            record.update(latency_s=round(time.monotonic() - t0, 3), text_raw=text)
-            _log("Segment {:.1f}s -> {:.2f}s: {:s}".format(seconds, time.monotonic() - t0, text))
+            latency = time.monotonic() - t0
+            record.update(latency_s=round(latency, 3), text_raw=text)
+            details = []
+            server_ms = [a["server_ms"] for a in attempts if "server_ms" in a]
+            if server_ms:
+                details.append("server {:.2f}s".format(server_ms[-1] / 1000.0))
+            if t0 - queued_at > 1.0:
+                details.append("waited {:.1f}s in queue".format(t0 - queued_at))
+            _log(
+                "Segment {:.1f}s -> {:.2f}s{:s}: {:s}".format(
+                    seconds, latency, " ({:s})".format(", ".join(details)) if details else "", text
+                )
+            )
             if ascii_punctuation:
                 text = format_text_ascii_punctuation(text)
             text = process_fn(text)
@@ -2291,12 +2354,16 @@ def text_from_openai_pipe(
             pending_period = ""
             if no_trailing_period:
                 text, pending_period = _split_final_period(text)
+            t_paste = time.monotonic()
             # try-catch approved: ydotool/wl-copy failures exit via sys.exit; keep the worker alive instead
             try:
                 handle_fn(0, text)
             except BaseException as ex:
                 _log("Paste failed: {!r}".format(ex))
                 _notify("Paste failed, text is in the clipboard", urgency="critical", ms=5000)
+            record["pasted_at_s"] = since_start()
+            if time.monotonic() - t_paste > 1.0:
+                _log("Paste took {:.1f}s.".format(time.monotonic() - t_paste))
             record["text_pasted"] = text
             session_text.append(text)
             handled_any = True
@@ -2325,7 +2392,7 @@ def text_from_openai_pipe(
         if speech_frames * frame_s >= min_speech_s:
             if verbose >= 1:
                 _log("VAD segment {:.1f}s, input gain {:+.1f} dB".format(keep * frame_s, agc.gain_db))
-            segment_queue.put((np.concatenate(segment[:keep]), segment_start_frame * frame_s))
+            segment_queue.put((np.concatenate(segment[:keep]), segment_start_frame * frame_s, time.monotonic()))
         segment, in_speech, speech_frames, silence_run = [], False, 0, 0
 
     code = 0
@@ -2385,6 +2452,7 @@ def text_from_openai_pipe(
             end_reason = "silence timeout" if any_speech else "no speech"
             break
 
+    session_record["stop_at_s"] = since_start()
     capture.stop()
 
     if code == -1:
@@ -2393,7 +2461,10 @@ def text_from_openai_pipe(
         flush_segment()
     segment_queue.put(None)
     worker_thread.join(timeout=60.0)
+    if worker_thread.is_alive():
+        _log("Transcription still running 60s after the stop, giving up on it.")
     handle_fn(SIMULATE_INPUT_CODE_COMMAND, "TEARDOWN")
+    session_record["end_at_s"] = since_start()
 
     if debug_audio_dir and debug_audio_buf:
         os.makedirs(debug_audio_dir, exist_ok=True)
@@ -2406,7 +2477,11 @@ def text_from_openai_pipe(
             with open(wav_path[: -len(".wav")] + ".json", "w", encoding="utf-8") as fh:
                 json.dump(session_record, fh, ensure_ascii=False, indent=1)
 
-    _log("Stopped: {:s}; {:.1f}s audio transcribed.".format(end_reason, audio_seconds_sent[0]))
+    _log(
+        "Stopped: {:s}; {:.1f}s audio transcribed, done {:.1f}s after the stop.".format(
+            end_reason, audio_seconds_sent[0], session_record["end_at_s"] - session_record["stop_at_s"]
+        )
+    )
     if end_reason != "audio stream stalled":
         _notify("Stopped" if handled_any or any_speech else "Stopped (no speech)")
     return handled_any

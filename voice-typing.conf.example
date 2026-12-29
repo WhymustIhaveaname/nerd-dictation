@@ -39,7 +39,7 @@
 # YDOTOOL, WTYPE, XDOTOOL, DOTOOL.
 #SIMULATE_INPUT_TOOL=YDOTOOL_CLIPBOARD
 
-# Keep every session's audio plus a JSON with the screen context, prompts and results (debugging).
+# Keep every session's audio plus a JSON with the screen context, prompts, results and timings (debugging).
 #DEBUG_AUDIO_DIR=""
 
 # Local sherpa-onnx engine (ENGINE=sherpa).
