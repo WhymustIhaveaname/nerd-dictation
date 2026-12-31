@@ -256,13 +256,7 @@ def simulate_typing_with_ydotool_clipboard(delete_prev_chars: int, text: str) ->
         if text == "SETUP":
             _ydotool_clipboard_session_text = ""
             _ydotool_clipboard_last_copied = ""
-            if YDOTOOL_CLIPBOARD_MODE == "restore":
-                # try-catch approved: without a snapshot the clipboard is simply left as it ends up
-                try:
-                    _ydotool_clipboard_snapshot = _clipboard_snapshot()
-                    _ydotool_clipboard_snapshot_ok = True
-                except (OSError, subprocess.SubprocessError):
-                    _ydotool_clipboard_snapshot_ok = False
+            _ydotool_clipboard_snapshot_ok = False  # the snapshot is taken at the first paste
         elif text == "TEARDOWN" and YDOTOOL_CLIPBOARD_MODE == "restore":
             if _ydotool_clipboard_snapshot_ok and _ydotool_clipboard_last_copied:
                 # Let the application read the last paste before the clipboard changes.
@@ -302,6 +296,17 @@ def simulate_typing_with_ydotool_clipboard(delete_prev_chars: int, text: str) ->
     if delete_prev_chars:
         _ydotool_clipboard_session_text = _ydotool_clipboard_session_text[:-delete_prev_chars]
     _ydotool_clipboard_session_text += text
+
+    if YDOTOOL_CLIPBOARD_MODE == "restore" and not _ydotool_clipboard_last_copied:
+        # The clipboard to restore, read just before the first copy rather than when dictation starts: on GNOME,
+        # wl-paste briefly takes the keyboard focus (it maps a window: there is no clipboard manager protocol),
+        # and at the start that made reading the focused terminal fail about one time in four.
+        # try-catch approved: without a snapshot the clipboard is simply left as it ends up
+        try:
+            _ydotool_clipboard_snapshot = _clipboard_snapshot()
+            _ydotool_clipboard_snapshot_ok = True
+        except (OSError, subprocess.SubprocessError):
+            _ydotool_clipboard_snapshot_ok = False
 
     # Use wl-copy + Shift+Ctrl+V to paste text via the Wayland clipboard.
     # Shift+Ctrl+V works in both terminals and GUI apps, whereas Ctrl+V
@@ -1840,14 +1845,18 @@ _ATSPI_STATE_ACTIVE = 1
 _ATSPI_STATE_FOCUSED = 12
 
 
-def focused_terminal_text(timeout: float = 0.3, max_visits: int = 400) -> Tuple[str, str]:
+def focused_terminal_text(timeout: float = 0.3, max_visits: int = 400) -> Tuple[str, str, str, List[str]]:
     """
     Text currently shown in the focused terminal, read through the AT-SPI accessibility bus.
 
-    Returns ``(app_name, text)``, or ``("", "")`` when the active window is not a terminal or the
-    toolkit does not expose one (GTK/VTE terminals such as Ptyxis do; Electron apps such as VS Code
-    don't unless accessibility is forced). Typically ~20 ms. Only the visible screen is exposed.
+    Returns ``(app_name, text, title, directories)``: the terminal's title as set by the shell or program
+    (e.g. "user@host: ~/project", also for a remote shell over ssh) and the paths shown as labels in its window
+    (e.g. Ptyxis shows the current directory under the title). ``("", "", "", [])`` when the active window is
+    not a terminal or the toolkit does not expose one (GTK/VTE terminals such as Ptyxis do; Electron apps such
+    as VS Code don't unless accessibility is forced). Typically ~20-50 ms. Only the visible screen is exposed.
     """
+    import re
+
     from jeepney import DBusAddress, new_method_call
     from jeepney.io.blocking import open_dbus_connection
 
@@ -1885,18 +1894,33 @@ def focused_terminal_text(timeout: float = 0.3, max_visits: int = 400) -> Tuple[
                 continue
             for win in active:
                 stack, visits = [win], 0
+                found: Optional[Tuple[str, str]] = None
+                directories: List[str] = []
                 while stack and visits < max_visits:
                     name, path = stack.pop()
                     visits += 1
                     role = call(name, path, _ATSPI_ACCESSIBLE, "GetRoleName")[0]
-                    if role == "terminal" and has_state(name, path, _ATSPI_STATE_FOCUSED):
-                        props = (_ATSPI_TEXT, "CharacterCount")
-                        count = call(name, path, "org.freedesktop.DBus.Properties", "Get", "ss", props)[0][1]
-                        return app_name, str(call(name, path, _ATSPI_TEXT, "GetText", "ii", (0, count))[0])
+                    if role == "terminal":
+                        if found is None and has_state(name, path, _ATSPI_STATE_FOCUSED):
+                            props = (_ATSPI_TEXT, "CharacterCount")
+                            count = call(name, path, "org.freedesktop.DBus.Properties", "Get", "ss", props)[0][1]
+                            text = str(call(name, path, _ATSPI_TEXT, "GetText", "ii", (0, count))[0])
+                            # VTE exposes the terminal title as the description.
+                            props = (_ATSPI_ACCESSIBLE, "Description")
+                            title = call(name, path, "org.freedesktop.DBus.Properties", "Get", "ss", props)[0][1]
+                            found = (text, str(title).strip())
+                        continue  # nothing else inside a terminal
+                    if role == "label":
+                        props = (_ATSPI_ACCESSIBLE, "Name")
+                        label = str(call(name, path, "org.freedesktop.DBus.Properties", "Get", "ss", props)[0][1])
+                        if re.fullmatch(r"[~/]\S+", label) and label not in directories:
+                            directories.append(label)
                     stack.extend(reversed(call(name, path, _ATSPI_ACCESSIBLE, "GetChildren")[0]))
+                if found:
+                    return app_name, found[0], found[1], directories
             if active:
-                return "", ""  # the active window belongs to this app and has no focused terminal
-    return "", ""
+                return "", "", "", []  # the active window belongs to this app and has no focused terminal
+    return "", "", "", []
 
 
 _SECRET_PATTERNS = (
@@ -2583,10 +2607,27 @@ def text_from_vad_pipe(
             # Snapshot of the screen when dictation starts (later the pasted text would echo into it).
             # try-catch approved: context is optional, any a11y/D-Bus failure just means no context
             try:
-                app, raw = focused_terminal_text()
+                t0 = time.monotonic()
+                app, raw, title, directories = focused_terminal_text()
                 screen[0] = clean_terminal_context(raw, terminal_context_chars) if raw else ""
-                session_record.update(terminal_app=app, terminal_raw=raw, terminal_context=screen[0])
-                _log("Terminal context: {:d} chars from {:s}.".format(len(screen[0]), app or "no focused terminal"))
+                # The title and directory are recorded but not sent: with "~/Hands" in the context (in the screen
+                # text or in the prompt), the directory name said in Mandarin speech stayed "汉字" (0 of 6 real
+                # segments fixed, 2026-12-31).
+                session_record.update(
+                    terminal_app=app,
+                    terminal_title=title,
+                    terminal_directories=directories,
+                    terminal_raw=raw,
+                    terminal_context=screen[0],
+                    terminal_read_s=round(time.monotonic() - t0, 3),
+                )
+                _log(
+                    "Terminal context: {:d} chars from {:s}{:s}.".format(
+                        len(screen[0]),
+                        app or "no focused terminal",
+                        " (title {!r}, directory {!r})".format(title, ", ".join(directories)) if app else "",
+                    )
+                )
             except Exception as ex:
                 _log("Terminal context unavailable: {!r}".format(ex))
         # Segments wait in the queue until the warm-up (opening the connection, or loading the local model)

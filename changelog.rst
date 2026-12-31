@@ -3,6 +3,12 @@
 Changelog
 #########
 
+- 2026/12/31: Fix ``--terminal-context`` finding no terminal in about one dictation in four with
+  ``--clipboard=restore``: the clipboard snapshot ran ``wl-paste`` at the start, which on GNOME briefly takes the
+  keyboard focus (it maps a window); it is now taken just before the first paste (and not at all without speech).
+- 2026/12/31: The debug JSON and the log also record the focused terminal's title and the directory shown in its
+  window (not sent to the model: on real recordings it did not help with directory names).
+  ``tests/replay_context.py`` replays recorded segments with extra screen context.
 - 2026/12/29: ``--engine=tinyasr`` can use TinyASR's native library (optional, built by ``tinyasr-build.sh`` into
   ``models/libtinyasr.so``, used when present): multi-threaded (``--tinyasr-threads``, default 4), a 6 s segment in
   0.16 s instead of 0.9 s with the WebAssembly build; ``--tinyasr-lib`` for another location.
