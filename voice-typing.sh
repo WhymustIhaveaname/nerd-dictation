@@ -121,7 +121,7 @@ if [ -z "$PID" ]; then
         notify-send -t 8000 -u critical "Voice Typing" "Set SHERPA_MODEL_DIR in $CONFIG_DIR/config"
         exit 1
     fi
-    notify-send -t 3000 -u normal "Voice Typing" "Loading local model..."
+    notify-send --transient -t 3000 -u normal "Voice Typing" "Loading local model..."
     "$PYTHON" "$NERD_DICTATION" begin \
         --engine=sherpa \
         --vosk-model-dir="$SHERPA_MODEL_DIR" \
@@ -135,7 +135,7 @@ if [ -z "$PID" ]; then
     echo $! >"$PIDFILE"
 elif [ "$(awk '/^State:/{print $2}' /proc/"$PID"/status 2>/dev/null)" = "T" ]; then
     kill -CONT "$PID"
-    notify-send -t 1500 -u low "Voice Typing" "Recording"
+    notify-send --transient -t 1500 -u low "Voice Typing" "Recording"
 else
-    notify-send -t 1500 -u low "Voice Typing" "Already recording (use the cancel hotkey to kill)"
+    notify-send --transient -t 1500 -u low "Voice Typing" "Already recording (use the cancel hotkey to kill)"
 fi

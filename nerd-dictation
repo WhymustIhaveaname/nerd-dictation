@@ -1833,10 +1833,13 @@ def _segment_separator(prev: str, text: str) -> str:
 
 
 def _notify(message: str, urgency: str = "low", ms: int = 1500) -> None:
+    # Transient except for errors: GNOME keeps every notify-send notification in the list, each as its own source
+    # (one per process), and thousands of "Recording"/"Stopped" made opening the calendar freeze the shell.
+    transient = [] if urgency == "critical" else ["--transient"]
     # try-catch approved: notifications are best-effort, a missing notify-send must not stop dictation
     try:
         subprocess.Popen(
-            ["notify-send", "-t", str(ms), "-u", urgency, "Voice Typing", message],
+            ["notify-send", *transient, "-t", str(ms), "-u", urgency, "Voice Typing", message],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

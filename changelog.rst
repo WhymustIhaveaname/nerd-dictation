@@ -3,6 +3,9 @@
 Changelog
 #########
 
+- 2027/01/01: Notifications other than errors are transient. GNOME Shell keeps each ``notify-send`` notification
+  in the list as a separate source (it groups them by process ID), so "Recording" and "Stopped" piled up by the
+  thousand and opening the calendar / notification list froze the shell for seconds.
 - 2027/01/01: Clipboard commands no longer crash or hang a dictation: restoring the clipboard at the end is best
   effort (a ``wl-paste`` that did not answer within its 2 s timeout had crashed the process, twice in 1443
   dictations, before the debug recording was saved), and every ``wl-copy`` has a 2 s timeout.
