@@ -121,6 +121,7 @@ if [ -z "$PID" ]; then
         notify-send -t 8000 -u critical "Voice Typing" "Set SHERPA_MODEL_DIR in $CONFIG_DIR/config"
         exit 1
     fi
+    # The one non-error notification: speech before the model has loaded (a few seconds) is lost.
     notify-send --transient -t 3000 -u normal "Voice Typing" "Loading local model..."
     "$PYTHON" "$NERD_DICTATION" begin \
         --engine=sherpa \
@@ -135,7 +136,4 @@ if [ -z "$PID" ]; then
     echo $! >"$PIDFILE"
 elif [ "$(awk '/^State:/{print $2}' /proc/"$PID"/status 2>/dev/null)" = "T" ]; then
     kill -CONT "$PID"
-    notify-send --transient -t 1500 -u low "Voice Typing" "Recording"
-else
-    notify-send --transient -t 1500 -u low "Voice Typing" "Already recording (use the cancel hotkey to kill)"
 fi

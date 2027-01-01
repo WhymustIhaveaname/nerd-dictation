@@ -3,9 +3,12 @@
 Changelog
 #########
 
-- 2027/01/01: Notifications other than errors are transient. GNOME Shell keeps each ``notify-send`` notification
-  in the list as a separate source (it groups them by process ID), so "Recording" and "Stopped" piled up by the
-  thousand and opening the calendar / notification list froze the shell for seconds.
+- 2027/01/01: Notifications only for errors the user must see (missing setup, failed transcription or paste,
+  stalled audio, a killed process) and sherpa's model loading. No more "Recording", "Stopped", "Cancelled" or
+  "Not running": recording shows as GNOME's microphone indicator and success as the pasted text. GNOME Shell keeps
+  each ``notify-send`` notification in its list as a separate source (it groups them by process ID), so they had
+  piled up by the thousand and opening the calendar / notification list froze the shell for seconds
+  (``--transient`` does not prevent that with Do Not Disturb on).
 - 2027/01/01: Clipboard commands no longer crash or hang a dictation: restoring the clipboard at the end is best
   effort (a ``wl-paste`` that did not answer within its 2 s timeout had crashed the process, twice in 1443
   dictations, before the debug recording was saved), and every ``wl-copy`` has a 2 s timeout.
