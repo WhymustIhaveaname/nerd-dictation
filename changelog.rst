@@ -3,6 +3,9 @@
 Changelog
 #########
 
+- 2027/01/01: Clipboard commands no longer crash or hang a dictation: restoring the clipboard at the end is best
+  effort (a ``wl-paste`` that did not answer within its 2 s timeout had crashed the process, twice in 1443
+  dictations, before the debug recording was saved), and every ``wl-copy`` has a 2 s timeout.
 - 2026/12/31: Fix ``--terminal-context`` finding no terminal in about one dictation in four with
   ``--clipboard=restore``: the clipboard snapshot ran ``wl-paste`` at the start, which on GNOME briefly takes the
   keyboard focus (it maps a window); it is now taken just before the first paste (and not at all without speech).
